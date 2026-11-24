@@ -1064,9 +1064,10 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         return self.n_jk_update + self.n_jk_energy + self.n_jk_response
 
-    # the last built and the last adopted effective potential, keyed by their densities
+    # the last built effective potential, keyed by its density, and whether it has been
+    # counted as built at a density the optimization moves to
     _last_potential = LastResult()
-    _adopted_potential = None
+    _last_potential_adopted = False
 
     # the GPU4PySCF object from which the driver was made, whose GPU builds the
     # effective potentials, Coulomb and exchange matrices and responses, and None for a
@@ -1301,6 +1302,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         if not self._last_potential.matches((dm,)):
             self._last_potential = LastResult.of((dm,), self._build_potential(dm))
+            self._last_potential_adopted = False
             self.n_jk_energy += 1
 
         return self._last_potential.value
@@ -1310,11 +1312,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         this function recounts the last build of the effective potential as one at a
         density the optimization moves to rather than a pure energy evaluation
         """
-        if (
-            self._last_potential.key
-            and self._adopted_potential is not self._last_potential
-        ):
-            self._adopted_potential = self._last_potential
+        if self._last_potential.key and not self._last_potential_adopted:
+            self._last_potential_adopted = True
             self.n_jk_energy -= 1
             self.n_jk_update += 1
 
@@ -1496,7 +1495,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         super()._reset()
         self._last_potential = LastResult()
-        self._adopted_potential = None
+        self._last_potential_adopted = False
         self._drop_adopted_routines()
 
     def _follow_orbitals(self) -> None:
