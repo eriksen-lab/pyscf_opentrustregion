@@ -57,7 +57,7 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     stability_setting_fields,
 )
 from pyopentrustregion import SolverSettings, StabilitySettings
-from pyopentrustregion.extensions.mo import MOSettings
+from pyopentrustregion.extensions.mo import MOSettings, mo_factory
 from pyopentrustregion.extensions.rotation_qn import rotation_qn_factory
 from pyopentrustregion.extensions.s_gek import s_gek_solver
 
@@ -755,8 +755,17 @@ class SCFTests(unittest.TestCase):
         otr = to_otr(mf_in)
         for name, value in settings.items():
             setattr(otr, name, value)
-        e_tot = otr.kernel(dm0=dm0)
+        with mock.patch(
+            "pyscf.opentrustregion.opentrustregion_interface.mo_factory",
+            wraps=mo_factory,
+        ) as factory:
+            e_tot = otr.kernel(dm0=dm0)
         check_no_referrers(self, otr)
+
+        # the MO extension receives orbitals of which each is contiguous in memory, so
+        # that it rotates them in place rather than a copy of them
+        for call in factory.call_args_list:
+            self.assertTrue(call.args[0].swapaxes(-1, -2).flags.c_contiguous)
 
         self.assertTrue(otr.converged)
         self.assertAlmostEqual(e_tot, ref, 8)

@@ -210,6 +210,22 @@ def weak_method(routine: Callable) -> Callable:
     return call
 
 
+def to_device(array: np.ndarray) -> Any:
+    """
+    this function copies an array in host memory to the GPU directly, whereas CuPy's
+    asarray first copies it into pinned host memory, so that the transfer can run
+    asynchronously, and its pinned memory pool keeps this memory allocated afterwards;
+    every array copied here is used right away on the same stream, so an asynchronous
+    transfer would gain nothing
+    """
+    import cupy
+
+    host = np.ascontiguousarray(array)
+    device = cupy.empty(host.shape, host.dtype)
+    device.set(host)
+    return device
+
+
 def assign_pyscf_logger(obj: object, settings: Settings) -> None:
     """
     this function hands the messages of the solver, the stability check or an
@@ -1008,9 +1024,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
     # every application, rather than the Hessian diagonal
     static_hess = True
 
-    # set while the kernel runs
+    # set by the kernel
     dm: np.ndarray
-    vhf: np.ndarray
     complex_orbitals: bool
 
     _keys = set(
@@ -1029,7 +1044,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             "h1e",
             "s1e",
             "dm",
-            "vhf",
             "fock",
             "kappa_mask",
             "rot_matrix_mask",
@@ -1215,16 +1229,16 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
             ks = self._gpu_scf
             xc_options: Dict[str, Any] = {}
-            to_host = xp.asnumpy
+            from_host, to_host = to_device, xp.asnumpy
         else:
             xp = np
             ks = self._scf
             initialize_grids = type(ks).initialize_grids
             xc_options = {"max_memory": ks.max_memory - lib.current_memory()[0]}
-            to_host = np.asarray
+            from_host, to_host = np.asarray, np.asarray
         mol = ks.mol
         ni = ks._numint
-        dms = xp.asarray(dm)
+        dms = from_host(dm)
         unrestricted = dms.ndim == 3
         dm_total = dms[0] + dms[1] if unrestricted else dms
 
@@ -1245,7 +1259,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         vj_tag = "vj_spin" if unrestricted else "vj"
         parts = (vj_tag, "vk") if hybrid else (vj_tag,)
         with self._incremental_base(dm, parts) as (dm_last, vhf_last):
-            ddm = dms if dm_last is None else dms - xp.asarray(dm_last)
+            ddm = dms if dm_last is None else dms - from_host(dm_last)
             vk = None
             if not hybrid:
                 vj = ks.get_j(mol, ddm, 1)
@@ -1264,9 +1278,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                     vj, vk = ks.get_jk(mol, ddm, 1)
                     vk = hyb * vk + (alpha - hyb) * ks.get_k(mol, ddm, 1, omega=omega)
         if dm_last is not None:
-            vj = vj + xp.asarray(getattr(vhf_last, vj_tag))
+            vj = vj + from_host(getattr(vhf_last, vj_tag))
             if vk is not None:
-                vk = vk + xp.asarray(vhf_last.vk)
+                vk = vk + from_host(vhf_last.vk)
 
         # the potential and the energies as PySCF's get_veff assembles them
         vj_total = vj[0] + vj[1] if unrestricted else vj
@@ -1328,7 +1342,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         import cupy
 
         gmf = self._gpu_scf
-        veff = gmf.get_veff(gmf.mol, cupy.asarray(dm))
+        veff = gmf.get_veff(gmf.mol, to_device(dm))
         tags = {
             name: float(getattr(veff, name))
             for name in ("ecoul", "exc")
@@ -1344,7 +1358,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         import cupy
 
         gmf = self._gpu_scf
-        vj, vk = gmf.get_jk(gmf.mol, cupy.asarray(dm), 1)
+        vj, vk = gmf.get_jk(gmf.mol, to_device(dm), 1)
         return cupy.asnumpy(vj), cupy.asnumpy(vk)
 
     # routines a kernel can replace or take over from the extension factories, and
@@ -1452,11 +1466,11 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         accepted = inspect.signature(self._gpu_scf.gen_response).parameters
         kwargs = {name: value for name, value in kwargs.items() if name in accepted}
         vind = self._gpu_scf.gen_response(
-            cupy.asarray(mo_coeff), cupy.asarray(mo_occ), **kwargs
+            to_device(mo_coeff), to_device(mo_occ), **kwargs
         )
 
         def response(dm1: np.ndarray) -> np.ndarray:
-            return cupy.asnumpy(vind(cupy.asarray(dm1)))
+            return cupy.asnumpy(vind(to_device(dm1)))
 
         return response
 
@@ -1491,9 +1505,11 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
     def _reset(self) -> None:
         """
         this function discards everything a previous kernel computed, including the
-        effective potentials and the routines it adopted from the extension factories
+        density, the effective potentials and the routines it adopted from the
+        extension factories
         """
         super()._reset()
+        self.__dict__.pop("dm", None)
         self._last_potential = LastResult()
         self._last_potential_adopted = False
         self._drop_adopted_routines()
@@ -1804,11 +1820,11 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         # perform orbital rotation and get new fock matrix
         u = self._exp_mat(self._unpack(self._rotation(kappa)))
         self.mo_coeff = self.rotate_mo(self.mo_coeff, u)
-        self.dm = self.make_rdm1(self.mo_coeff, self.mo_occ)
-        self.vhf = self._potential(self.dm)
+        dm = self.make_rdm1(self.mo_coeff, self.mo_occ)
+        vhf = self._potential(dm)
         self._count_update()
-        self.fock = self.get_fock(self.h1e, self.s1e, self.vhf, self.dm)
-        energy = self._scf.energy_tot(self.dm, self.h1e, self.vhf)
+        self.fock = self.get_fock(self.h1e, self.s1e, vhf, dm)
+        energy = self._scf.energy_tot(dm, self.h1e, vhf)
         new_grad, hess_x, new_h_diag = self.gen_g_hop(
             self.mo_coeff, self.mo_occ, self.fock
         )
@@ -1831,6 +1847,61 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         # the rotation QN object keeps the Hessian linear transformation the orbital
         # update of its host returned last, so it refers to this object weakly
         return energy, weak_method(self._count_hess_x)
+
+    def _initial_guess(
+        self,
+        mo_coeff: Optional[np.ndarray],
+        mo_occ: Optional[np.ndarray],
+        dm0: Optional[np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        """
+        this function returns the orbitals, occupations and density of the initial
+        guess and whether it is a density, either the given orbitals with their density
+        or the eigenvectors of the Fock matrix of the given or a generated density,
+        whose potential it evaluates
+        """
+        # orthogonalize the AO basis for the eigensolver as PySCF's own kernel does,
+        # which removes linearly dependent AOs, if this version of PySCF supports it
+        eig_kwargs = (
+            {"x": self.check_linear_dependency(self.s1e)}
+            if hasattr(self, "check_linear_dependency")
+            else {}
+        )
+
+        # the OAO basis rotates all AOs, so it cannot exclude linearly dependent ones
+        if self.oao and "x" in eig_kwargs:
+            if eig_kwargs["x"].shape[1] < self.s1e.shape[0]:
+                raise NotImplementedError(
+                    "The OAO basis is not currently implemented for linearly "
+                    "dependent AOs."
+                )
+
+        # the given orbitals, whose orbital energies only set the occupation-related
+        # attributes of the object
+        if mo_coeff is not None and mo_occ is not None:
+            dm = self.make_rdm1(mo_coeff, mo_occ)
+            vhf = self._potential(dm)
+            self._count_update()
+            fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
+            mo_energy, mo_tmp = self.eig(fock, self.s1e, **eig_kwargs)
+            self.get_occ(mo_energy, mo_tmp)
+            return mo_coeff, mo_occ, dm, False
+
+        # the eigenvectors of the Fock matrix of the given or a generated density
+        dm = dm0
+        if dm is None:
+            lib.logger.debug(
+                self,
+                "Initial guess density matrix is not given. Generating initial guess "
+                f"from {self.init_guess}",
+            )
+            dm = self.get_init_guess(self._scf.mol, self.init_guess)
+        vhf = self._potential(dm)
+        self._count_update()
+        fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
+        mo_energy, mo_coeff = self.eig(fock, self.s1e, **eig_kwargs)
+        mo_occ = self.get_occ(mo_energy, mo_coeff)
+        return mo_coeff, mo_occ, dm, True
 
     def kernel(
         self,
@@ -1895,6 +1966,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             raise NotImplementedError(
                 "OAO and density QN are not currently implemented for ROHF."
             )
+
         # rotation QN takes the static part of the Hessian of the MO basis as its
         # initial Hessian
         if rotation_qn and self.oao:
@@ -1920,51 +1992,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 "and periodic systems."
             )
 
-        # orthogonalize the AO basis for the eigensolver as PySCF's own kernel does,
-        # which removes linearly dependent AOs, if this version of PySCF supports it
-        eig_kwargs = (
-            {"x": self.check_linear_dependency(self.s1e)}
-            if hasattr(self, "check_linear_dependency")
-            else {}
-        )
-
-        # the OAO basis rotates all AOs, so it cannot exclude linearly dependent ones
-        if self.oao and "x" in eig_kwargs:
-            if eig_kwargs["x"].shape[1] < self.s1e.shape[0]:
-                raise NotImplementedError(
-                    "The OAO basis is not currently implemented for linearly "
-                    "dependent AOs."
-                )
-
         # get initial guess, either orbitals with their density or the eigenvectors of
         # the Fock matrix of a density
-        if mo_coeff is not None and mo_occ is not None:
-            density_guess = False
-            dm = self.make_rdm1(mo_coeff, mo_occ)
-            vhf = self._potential(dm)
-            self._count_update()
-            self.dm, self.vhf = dm, vhf
-            fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
-            mo_energy, mo_tmp = self.eig(fock, self.s1e, **eig_kwargs)
-            self.get_occ(mo_energy, mo_tmp)
-            mo_tmp = None
-
-        else:
-            density_guess = True
-            dm = dm0
-            if dm is None:
-                lib.logger.debug(
-                    self,
-                    "Initial guess density matrix is not given. Generating initial "
-                    f"guess from {self.init_guess}",
-                )
-                dm = self.get_init_guess(self._scf.mol, self.init_guess)
-            vhf = self._potential(dm)
-            self._count_update()
-            self.dm, self.vhf = dm, vhf
-            fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
-            mo_energy, mo_coeff = self.eig(fock, self.s1e, **eig_kwargs)
-            mo_occ = self.get_occ(mo_energy, mo_coeff)
+        mo_coeff, mo_occ, dm, density_guess = self._initial_guess(mo_coeff, mo_occ, dm0)
 
         # exact orbital updates of RHF and UHF in the MO basis come from the MO
         # extension, which rotates real orbitals and evaluates responses at a density,
@@ -1983,13 +2013,15 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 "orbitals."
             )
 
-        # the MO extension evaluates the density of the orbitals of a density guess
-        # itself, whereas the routines of this object start from it
+        # the routines of this object start from the potential of the orbitals of a
+        # density guess, which the MO extension evaluates itself, and only the OAO
+        # extension starts from their density
         if density_guess and not mo:
             dm = self.make_rdm1(mo_coeff, mo_occ)
-            vhf = self._potential(dm)
+            self._potential(dm)
             self._count_update()
-            self.dm, self.vhf = dm, vhf
+        if not self.oao:
+            dm = None
 
         # share the in-core integrals the wrapped object has just built for the
         # initial potential so that the responses, which go through this object,
@@ -1998,17 +2030,21 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         if self.mol is self._scf.mol and not getattr(self, "with_df", None):
             self._eri = self._scf._eri
 
+        # this object rotates a copy of the initial orbitals
         self.mo_coeff, self.mo_occ = np.array(mo_coeff), mo_occ
+        mo_coeff = None
 
         # fix phases of MO coefficients to improve deterministic behavior
         self._fix_phase()
 
-        # the MO extension expects the occupied orbitals of every spin first
+        # the MO extension expects the occupied orbitals of every spin first and
+        # rotates the orbitals in place if each of them is contiguous in memory, and a
+        # copy otherwise
         if mo:
             order = np.argsort(np.asarray(self.mo_occ) == 0, axis=-1, kind="stable")
             self.mo_coeff = np.take_along_axis(
-                self.mo_coeff, order[..., None, :], axis=-1
-            )
+                self.mo_coeff.swapaxes(-1, -2), order[..., :, None], axis=-2
+            ).swapaxes(-1, -2)
             self.mo_occ = np.take_along_axis(np.asarray(self.mo_occ), order, axis=-1)
 
         # get the parameters, the occupied-virtual rotations, which are complex for
@@ -2080,10 +2116,12 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                         )
                         self._adopt("_func", obj_func)
                     elif self.oao:
+                        # the extension updates the density in place
                         if isinstance(self, RHFOTR):
-                            dm_per_spin_ao = self.dm / 2
+                            dm_per_spin_ao = dm / 2
                         else:
-                            dm_per_spin_ao = self.dm
+                            dm_per_spin_ao = np.array(dm)
+                        dm = None
                         oao_settings = OAOSettings()
                         assign_extension_settings(
                             self, oao_settings, oao_setting_fields
