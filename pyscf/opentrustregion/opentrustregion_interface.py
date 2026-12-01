@@ -119,12 +119,17 @@ class LastResult:
     value: Any = None
 
     @classmethod
-    def of(cls, key: Tuple[np.ndarray, ...], value: Any) -> LastResult:
+    def of(
+        cls, key: Tuple[np.ndarray, ...], value: Any, copy: bool = True
+    ) -> LastResult:
         """
         this function returns the result computed at a point, keyed by copies of the
         arrays that define the point, so that changing these arrays in place does not
-        change the key
+        change the key, or by the arrays themselves if the caller hands them over,
+        which it can only do if nothing else refers to them
         """
+        if not copy:
+            return cls(tuple(key), value)
         return cls(tuple(np.array(array, copy=True) for array in key), value)
 
     def matches(self, key: Tuple[np.ndarray, ...]) -> bool:
@@ -1282,6 +1287,12 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             if vk is not None:
                 vk = vk + from_host(vhf_last.vk)
 
+        # the density and the potential of the last build are not needed any more, so
+        # they are released before the potential of this build is assembled and, on the
+        # GPU, copied to host memory, rather than once this build replaces them
+        dm_last = vhf_last = None
+        self._last_potential = LastResult()
+
         # the potential and the energies as PySCF's get_veff assembles them
         vj_total = vj[0] + vj[1] if unrestricted else vj
         veff = vxc + vj_total
@@ -1309,13 +1320,17 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             tags["vj_spin"] = to_host(vj)
         return lib.tag_array(to_host(veff), **tags)
 
-    def _potential(self, dm: np.ndarray) -> lib.NPArrayWithTag:
+    def _potential(self, dm: np.ndarray, copy: bool = True) -> lib.NPArrayWithTag:
         """
         this function returns the effective potential at a density, reusing the last
-        one whenever the density is unchanged
+        one whenever the density is unchanged, for which it keeps a copy of the density
+        or, if the caller hands it over because nothing else refers to it, the density
+        itself
         """
         if not self._last_potential.matches((dm,)):
-            self._last_potential = LastResult.of((dm,), self._build_potential(dm))
+            self._last_potential = LastResult.of(
+                (dm,), self._build_potential(dm), copy=copy
+            )
             self._last_potential_adopted = False
             self.n_jk_energy += 1
 
@@ -2529,13 +2544,14 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         and OAO extensions and, if asked for, the Fock matrix and the response function
         """
         # anything the caller did not ask for is not built
-        veff = self._potential(2.0 * dm)
+        dm_total = 2.0 * dm
+        veff = self._potential(dm_total, copy=False)
         if fock is not None:
-            self.fock = self.get_fock(self.h1e, self.s1e, veff, 2.0 * dm)
+            self.fock = self.get_fock(self.h1e, self.s1e, veff, dm_total)
             fock[:, :] = self.fock
         response = self._response_function(dm, 2.0) if get_response else None
 
-        return self._scf.energy_tot(2.0 * dm, self.h1e, veff), response
+        return self._scf.energy_tot(dm_total, self.h1e, veff), response
 
     def _evaluate_dm_density_qn(
         self,
@@ -2552,30 +2568,37 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         potential
         """
         # anything the caller did not ask for is not built
-        veff = self._potential(2.0 * dm)
+        dm_total = 2.0 * dm
+        veff = self._potential(dm_total, copy=False)
 
         # linear (Coulomb and exact exchange) part of the potential, the Coulomb minus
         # the exact-exchange potential, which is half the exchange matrix tagged onto
         # the potential, already weighted by the exact-exchange fractions of the
-        # functional, and vanishes without exact exchange
+        # functional, and vanishes without exact exchange; the parts are written
+        # straight into the caller's arrays, without temporaries of their size
         vk = getattr(veff, "vk", None)
-        exchange = 0.0 if vk is None else 0.5 * np.asarray(vk)
         if v_coulomb is not None:
             v_coulomb[:, :] = veff.vj
         if v_exchange is not None:
-            v_exchange[:, :] = exchange
+            if vk is None:
+                v_exchange[:, :] = 0.0
+            else:
+                np.multiply(vk, 0.5, out=v_exchange)
 
-        # non-linear (exchange-correlation) part, which Hartree-Fock does not have
+        # non-linear (exchange-correlation) part, the potential minus the linear part,
+        # which Hartree-Fock does not have
         if v_nonlinear is not None:
             if isinstance(self, scf.hf.KohnShamDFT):
-                v_nonlinear[:, :] = np.asarray(veff) - (np.asarray(veff.vj) - exchange)
+                np.subtract(veff, veff.vj, out=v_nonlinear)
+                if vk is not None:
+                    v_nonlinear += v_exchange if v_exchange is not None else 0.5 * vk
             else:
                 v_nonlinear[:, :] = 0.0
 
         if fock is not None:
-            fock[:, :] = self.get_fock(self.h1e, self.s1e, veff, 2.0 * dm)
+            fock[:, :] = self.get_fock(self.h1e, self.s1e, veff, dm_total)
 
-        return self._scf.energy_tot(2.0 * dm, self.h1e, veff)
+        return self._scf.energy_tot(dm_total, self.h1e, veff)
 
     def _static_channels(self) -> List[Tuple[np.ndarray, np.ndarray, float]]:
         """
@@ -3048,11 +3071,11 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
 
         # exact-exchange potential of each spin, the exchange matrix tagged onto the
         # potential, already weighted by the exact-exchange fractions of the
-        # functional, which vanishes without exact exchange
+        # functional, which vanishes without exact exchange; the parts are written
+        # straight into the caller's arrays, without temporaries of their size
         vk = getattr(veff, "vk", None)
-        exchange = 0.0 if vk is None else np.asarray(vk)
         if v_exchange is not None:
-            v_exchange[:, :, :] = exchange
+            v_exchange[:, :, :] = 0.0 if vk is None else vk
 
         # Coulomb potential of the density matrix of each spin, which Hartree-Fock tags
         # onto its potential, while Kohn-Sham tags only that of the total density and
@@ -3067,7 +3090,10 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
         # Hartree-Fock does not have
         if v_nonlinear is not None:
             if ks:
-                v_nonlinear[:, :, :] = np.asarray(veff) - (vj[0] + vj[1] - exchange)
+                np.subtract(veff, vj[0], out=v_nonlinear)
+                v_nonlinear -= vj[1]
+                if vk is not None:
+                    v_nonlinear += vk
             else:
                 v_nonlinear[:, :, :] = 0.0
 
