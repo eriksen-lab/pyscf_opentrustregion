@@ -111,6 +111,25 @@ A grid changed in place, as by `mf.grids.level = 4`, reaches both objects, since
 share it. To approximate the Hessian on purpose with a coarser grid, PySCF 2.15 and
 later provide `mf.set_second_grids()`, whose grid only the Hessian uses.
 
+### Density QN and the OAO basis
+
+For RHF and UHF and their Kohn–Sham counterparts, `qn_method` replaces the exact Hessian
+by a quasi-Newton approximation built from the density matrices of earlier iterations,
+which needs no response builds: `"ms_sr1"`, which we recommend, `"arh"`, `"sym_arh"`,
+`"ms_psb"` or `"ms_sp"`. A converged point is then checked with the exact Hessian,
+unless `stability` is set on the object. `oao = True` parameterizes the orbitals in the
+orthogonalized AO basis instead of the MO basis, with or without `qn_method`. The
+settings of these extensions are set as attributes as well, with the names in the
+[OpenTrustRegion README](https://github.com/eriksen-lab/opentrustregion#optional-extensions),
+which also describes the methods. Neither is available for ROHF, GHF, X2C, complex
+orbitals and periodic systems, nor the OAO basis for symmetry-adapted orbitals.
+
+```python
+mf = to_otr(scf.RKS(mol, xc="B3LYP"))
+mf.qn_method = "ms_sr1"
+mf.kernel()
+```
+
 ### Orbital localization
 
 The Boys, Pipek–Mezey and Edmiston–Ruedenberg localizers are converted the same way:

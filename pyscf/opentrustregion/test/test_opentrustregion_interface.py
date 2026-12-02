@@ -45,6 +45,7 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     assign_extension_settings,
     assign_solver_settings,
     assign_stability_settings,
+    density_qn_methods,
     mo_setting_fields,
     non_setting_fields,
     setting_is_assignable,
@@ -789,6 +790,27 @@ class SCFTests(unittest.TestCase):
                 for setting, value in settings.items():
                     setattr(otr, setting, value)
                 self.assertRaises(NotImplementedError, otr.kernel, **kernel_args)
+
+    def test_density_qn(self) -> None:
+        # every density QN method reaches the minimum of RHF and UHF in the MO and the
+        # OAO basis with an approximate Hessian, which needs no response builds, while
+        # the stability check the kernel turns on for it builds them for the exact
+        # Hessian; a method of no extension is rejected before the kernel starts
+        for (name, make, molecule), oao, qn_method in product(
+            (("RHF", scf.RHF, mol), ("UHF", scf.UHF, mol_open)),
+            (False, True),
+            density_qn_methods,
+        ):
+            with self.subTest(case=name, oao=oao, qn_method=qn_method):
+                otr = self._check(
+                    make(molecule), make(molecule), oao=oao, qn_method=qn_method
+                )
+                self.assertGreater(otr.n_jk_response_stability, 0)
+                self.assertEqual(otr.n_jk_response, otr.n_jk_response_stability)
+        otr = to_otr(scf.RHF(mol))
+        otr.qn_method = "sr1"
+        self.assertRaises(ValueError, otr.kernel)
+        self.assertEqual(otr.n_update_orbs, 0)
 
     def test_linear_dependencies(self) -> None:
         # PySCF removes the linear dependencies of a basis, here at a threshold raised

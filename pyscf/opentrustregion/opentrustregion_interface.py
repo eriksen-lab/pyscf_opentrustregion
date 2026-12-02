@@ -134,7 +134,7 @@ density_qn_setting_fields = setting_fields(DensityQNSettingsC)
 
 # the quasi-Newton methods of the density QN extension, which update the Hessian in the
 # space of the density matrices
-density_qn_methods = ("arh", "symm_arh", "ms_psb", "ms_sp", "ms_sr1")
+density_qn_methods = ("ms_sr1", "arh", "sym_arh", "ms_psb", "ms_sp")
 
 # PySCF uses these field names itself, so their values are inherited from PySCF rather
 # than chosen for the solver and must not silently override the solver's own defaults
@@ -352,10 +352,7 @@ class OTR:
         self.__dict__.pop("_raw_hess_x", None)
         self.__dict__.pop("_raw_approx_hess_x", None)
 
-    # raw and counted approximate orbital updates and Hessian linear transformations;
-    # the raw orbital update is the object a factory returns, whose Hessian linear
-    # transformation the stability check uses
-    _raw_approx_update_orbs: Any = None
+    # raw and counted approximate Hessian linear transformations
     _raw_approx_hess_x: OTRHessX
 
     def _count_approx_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
@@ -382,14 +379,6 @@ class OTR:
             return func, self._count_approx_hess_x
 
         return update_orbs
-
-    def _approx_stability_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
-        """
-        this function performs the approximate Hessian linear transformation of the
-        quasi-Newton extension for a stability check and counts it
-        """
-        self._raw_approx_update_orbs.hess_x(x, hx)
-        self.n_hess_x_stability += 1
 
     # the boolean stability setting of the solver shadows the stability() method of
     # PySCF's mean-field and localizer classes; the equivalent is stability_check()
@@ -925,6 +914,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         needs and their get_veff do not keep; for a driver made from a GPU4PySCF
         object, it builds on the GPU and returns arrays in host memory
         """
+        from_host: Callable[..., Any]
+        to_host: Callable[..., Any]
         if self._gpu_scf is not None:
             import cupy as xp
             from gpu4pyscf.dft.rks import initialize_grids
@@ -1081,7 +1072,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         "_func",
         "_update_orbs",
         "_approx_update_orbs",
-        "_raw_approx_update_orbs",
         "project",
         "precond",
         "stability_get_extra_trial_vectors",
@@ -1253,16 +1243,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         n_jk_response = self.n_jk_response
         super()._count_stability_hess_x(x, hx)
-        self.n_jk_response_stability += self.n_jk_response - n_jk_response
-
-    def _approx_stability_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
-        """
-        this function performs the approximate Hessian linear transformation of the
-        quasi-Newton extension for a stability check and counts it together with the
-        two-electron response builds it requires
-        """
-        n_jk_response = self.n_jk_response
-        super()._approx_stability_hess_x(x, hx)
         self.n_jk_response_stability += self.n_jk_response - n_jk_response
 
     def _qn_method(self) -> Optional[str]:
@@ -1564,6 +1544,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
         # get initial guess, either orbitals with their density or the eigenvectors of
         # the Fock matrix of a density
+        dm: Optional[np.ndarray]
         mo_coeff, mo_occ, dm, density_guess = self._initial_guess(mo_coeff, mo_occ, dm0)
 
         # exact orbital updates of RHF and UHF in the MO basis come from the MO
@@ -1686,8 +1667,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                         self._adopt("_func", obj_func)
                     elif self.oao:
                         # the extension updates the density in place
+                        dm_per_spin_ao: np.ndarray
                         if isinstance(self, RHFOTR):
-                            dm_per_spin_ao = dm / 2
+                            dm_per_spin_ao = np.asarray(dm) / 2
                         else:
                             dm_per_spin_ao = np.array(dm)
                         dm = None
@@ -1767,7 +1749,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                         return func, hess_x
 
                     self._approx_update_orbs = wrapped_approx_update_orbs
-                    self._raw_approx_update_orbs = approx_update_orbs
             finally:
                 self._adopted_routines = tuple(
                     name
@@ -1775,7 +1756,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                     if self.__dict__.get(name) is not routines[name]
                 )
 
-            # set (approximate) Hessian linear transformation for stability check
+            # set Hessian linear transformation for stability check
             if settings.stability:
                 # get linear transformation function which is continuously updated as
                 # the orbitals move
@@ -1785,10 +1766,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 self._update_orbs(kappa, grad, h_diag)
 
                 settings.stability_hess_x = weak_method(self._count_stability_hess_x)
-                if hasattr(self, "_approx_update_orbs"):
-                    settings.stability_settings.approx_hess_x = weak_method(
-                        self._approx_stability_hess_x
-                    )
 
             # call solver
             self._solve(
