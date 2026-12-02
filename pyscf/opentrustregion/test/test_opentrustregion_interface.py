@@ -56,6 +56,7 @@ from pyscf.opentrustregion.opentrustregion_interface import (
 )
 from pyopentrustregion import SolverSettings, StabilitySettings
 from pyopentrustregion.extensions.mo import MOSettings, mo_factory
+from pyopentrustregion.extensions.oao import oao_factory
 
 # fixtures shared by every test, built once in setUpModule
 mol: gto.Mole
@@ -247,9 +248,10 @@ def check_large_rotation_is_rejected(test: unittest.TestCase, obj: Any) -> None:
 def check_no_referrers(test: unittest.TestCase, obj: Any) -> None:
     """
     this function checks that nothing but the frames holding an object refers to it
-    after its kernel, since the routines it adopted from the extension factories, the
-    functions these call and its settings refer to it weakly, so that it is in no
-    reference cycle and freed without the garbage collector once these frames are gone
+    after its kernel, since nothing it keeps refers to the extension objects, the
+    routines of the extension factories and the settings, which refer to it, so that it
+    is in no reference cycle and freed without the garbage collector once these frames
+    are gone
     """
     referrers = gc.get_referrers(obj)
     test.assertEqual(
@@ -616,12 +618,20 @@ class SCFTests(unittest.TestCase):
             wraps=mo_factory,
         ) as factory:
             e_tot = otr.kernel(dm0=dm0)
-        check_no_referrers(self, otr)
 
         # the MO extension receives orbitals of which each is contiguous in memory, so
         # that it rotates them in place rather than a copy of them
-        for call in factory.call_args_list:
-            self.assertTrue(call.args[0].swapaxes(-1, -2).flags.c_contiguous)
+        self.assertTrue(
+            all(
+                call.args[0].swapaxes(-1, -2).flags.c_contiguous
+                for call in factory.call_args_list
+            )
+        )
+
+        # the recorded calls hold the arguments of the factory, which refer to the
+        # object
+        factory.reset_mock()
+        check_no_referrers(self, otr)
 
         self.assertTrue(otr.converged)
         self.assertAlmostEqual(e_tot, ref, 8)
@@ -646,8 +656,15 @@ class SCFTests(unittest.TestCase):
                 8,
             )
 
-        # check if the gradient is converged
-        self.assertLess(gradient_rms(otr), SolverSettings().conv_tol)
+        # check if the gradient is converged, as the root mean square over the
+        # parameters of the basis of the kernel: the OAO parameters also hold the
+        # occupied-occupied and virtual-virtual rotations, whose gradient vanishes
+        n_param = otr.n_param
+        if otr.oao:
+            n_particle = 1 if isinstance(otr, RHFOTR) else 2
+            n_param = n_particle * otr.mol.nao * (otr.mol.nao - 1) // 2
+        grad_rms = gradient_rms(otr) * np.sqrt(otr.n_param / n_param)
+        self.assertLess(grad_rms, SolverSettings().conv_tol)
         return otr
 
     def test_stability_is_a_setting(self) -> None:
@@ -795,7 +812,8 @@ class SCFTests(unittest.TestCase):
         # every density QN method reaches the minimum of RHF and UHF in the MO and the
         # OAO basis with an approximate Hessian, which needs no response builds, while
         # the stability check the kernel turns on for it builds them for the exact
-        # Hessian; a method of no extension is rejected before the kernel starts
+        # Hessian; a method of no extension, and multisecant SR1 for a functional with
+        # a negative fraction of exact exchange, are rejected before the kernel starts
         for (name, make, molecule), oao, qn_method in product(
             (("RHF", scf.RHF, mol), ("UHF", scf.UHF, mol_open)),
             (False, True),
@@ -811,6 +829,11 @@ class SCFTests(unittest.TestCase):
         otr.qn_method = "sr1"
         self.assertRaises(ValueError, otr.kernel)
         self.assertEqual(otr.n_update_orbs, 0)
+        otr = to_otr(dft.RKS(mol, xc="-0.1*HF + 1.1*B88, LYP"))
+        otr.qn_method = "ms_sr1"
+        self.assertRaises(NotImplementedError, otr.kernel)
+        self.assertEqual(otr.n_update_orbs, 0)
+        self.assertEqual(otr.n_jk, 0)
 
     def test_linear_dependencies(self) -> None:
         # PySCF removes the linear dependencies of a basis, here at a threshold raised
@@ -906,6 +929,18 @@ class SCFTests(unittest.TestCase):
                 self.assertEqual(otr.n_param, 0)
                 stable, _ = check_stability_shape(self, otr)
                 self.assertTrue(stable)
+
+    def test_oao_basis_can_have_no_rotation(self) -> None:
+        # a single AO has no rotation between orthogonalized AOs, so the kernel keeps
+        # the orbitals it starts from in the OAO basis too
+        hydrogen = gto.M(atom="H", basis="sto-3g", spin=1, verbose=0)
+        ref = scf.UHF(hydrogen).kernel()
+        otr = to_otr(scf.UHF(hydrogen))
+        otr.oao = True
+        self.assertAlmostEqual(otr.kernel(), ref, 8)
+        self.assertEqual(otr.n_param, 0)
+        stable, _ = check_stability_shape(self, otr)
+        self.assertTrue(stable)
 
     def test_potential_is_built_incrementally(self) -> None:
         # in direct SCF without in-core integrals, where PySCF's own SCF builds the
@@ -1023,8 +1058,8 @@ class SCFTests(unittest.TestCase):
                     )
                     del otr._scf.get_j
 
-        # with a solvent model, PySCF builds the potential, and the Coulomb potential of
-        # each spin takes a Coulomb build of one spin density
+        # with a solvent model, PySCF builds the potential, and the Coulomb potential
+        # of each spin takes a Coulomb build of one spin density
         ref = dft.UKS(mol_open, xc="b3lyp")
         otr = to_otr(dft.UKS(mol_open, xc="b3lyp").ddCOSMO())
         self.assertFalse(otr._plain_unrestricted_kohn_sham())
@@ -1036,11 +1071,11 @@ class SCFTests(unittest.TestCase):
         )
 
     def test_sgx(self) -> None:
-        # with sgX, whose screening and periodic full rebuilds the incremental potential
-        # builds keep, the Hartree-Fock and Kohn-Sham drivers reach the energy of
-        # PySCF's sgX SCF, with the exact Hessian, whose responses go through sgX's
-        # get_jk on a view of the driver, and with multisecant SR1, whose minimum the
-        # stability check confirms
+        # with sgX, whose screening and periodic full rebuilds the incremental
+        # potential builds keep, the Hartree-Fock and Kohn-Sham drivers reach the
+        # energy of PySCF's sgX SCF, with the exact Hessian, whose responses go through
+        # sgX's get_jk on a view of the driver, and with multisecant SR1, whose minimum
+        # the stability check confirms
         for name, make_mf, molecule in (
             ("sgX RHF", scf.RHF, mol),
             ("sgX RKS", lambda m: dft.RKS(m, xc="b3lyp"), mol),
@@ -1063,6 +1098,46 @@ class SCFTests(unittest.TestCase):
         otr.kernel()
         self.assertGreater(otr.n_update_orbs, 0)
         self.assertGreater(otr.n_hess_x, 0)
+
+    def test_potential_builds_are_counted_by_kind(self) -> None:
+        # every effective potential the kernel builds is counted once, either at a
+        # point the optimization moves to or as the energy of a trial point it does not
+        # take, as the line search evaluates them, so that the points moved to cost the
+        # same builds with and without the line search, which only adds builds at trial
+        # points
+        for name, make, molecule, options in (
+            ("ROHF", scf.ROHF, mol_open, {}),
+            ("RHF", scf.RHF, mol, {}),
+            ("UHF in the OAO basis", scf.UHF, mol_open, {"oao": True}),
+            ("RHF with ARH", scf.RHF, mol, {"qn_method": "arh"}),
+            (
+                "UHF in the OAO basis with MS-SR1",
+                scf.UHF,
+                mol_open,
+                {"oao": True, "qn_method": "ms_sr1"},
+            ),
+        ):
+            with self.subTest(case=name):
+                builds_per_point = []
+                for line_search in (False, True):
+                    otr = to_otr(make(molecule))
+                    for option, value in options.items():
+                        setattr(otr, option, value)
+                    otr.line_search = line_search
+                    builds: List[None] = []
+                    get_jk = otr._scf.get_jk
+
+                    def counting_get_jk(*args: Any, **kwargs: Any) -> Any:
+                        builds.append(None)
+                        return get_jk(*args, **kwargs)
+
+                    otr._scf.get_jk = counting_get_jk
+                    otr.kernel()
+                    self.assertTrue(otr.converged)
+                    self.assertEqual(otr.n_jk_update + otr.n_jk_energy, len(builds))
+                    self.assertEqual(otr.n_jk_energy > 0, line_search)
+                    builds_per_point.append(otr.n_jk_update - otr.n_update_orbs)
+                self.assertEqual(builds_per_point[0], builds_per_point[1])
 
     def test_derivatives_match_finite_differences(self) -> None:
         # the gradient and Hessian PySCF provides for GHF are doubled as those of the
@@ -1127,13 +1202,33 @@ class SCFTests(unittest.TestCase):
         mol_stretched = gto.M(atom="H 0 0 0; H 0 0 3.0", basis="6-31g", verbose=0)
         rhf = scf.RHF(mol_stretched).run()
 
-        # the kernel adopts the routines of the MO or the OAO extension, whose
-        # extension objects keep the orbitals of the kernel
+        # the kernel takes the orbital updates from the MO or the OAO extension, whose
+        # objects are freed without the garbage collector once it returns
         for oao in (False, True):
             with self.subTest(oao=oao):
                 otr = to_otr(scf.UHF(mol_stretched))
                 otr.oao = oao
-                e_tot = otr.kernel()
+                name, factory = (
+                    ("oao_factory", oao_factory) if oao else ("mo_factory", mo_factory)
+                )
+                funcs: List[weakref.ref] = []
+
+                def recording_factory(*args: Any) -> Tuple[Callable, Callable]:
+                    update_orbs, func = factory(*args)
+                    funcs.append(weakref.ref(func))
+                    return update_orbs, func
+
+                gc.disable()
+                try:
+                    with mock.patch(
+                        f"pyscf.opentrustregion.opentrustregion_interface.{name}",
+                        recording_factory,
+                    ):
+                        e_tot = otr.kernel()
+                    freed = len(funcs) == 1 and funcs[0]() is None
+                finally:
+                    gc.enable()
+                self.assertTrue(freed)
 
                 # the solver escapes the restricted solution on its own, so its own
                 # result is a minimum
@@ -1141,27 +1236,11 @@ class SCFTests(unittest.TestCase):
                 stable, _ = check_stability_shape(self, otr)
                 self.assertTrue(stable)
 
-                # a copy checks its orbitals with its own routines, since the
-                # extension objects of the routines the kernel adopted refer to the
-                # object whose kernel ran
-                n_hess_x_stability = otr.n_hess_x_stability
-                stable, _ = check_stability_shape(self, otr.copy())
-                self.assertTrue(stable)
-                self.assertEqual(otr.n_hess_x_stability, n_hess_x_stability)
-
                 # placing the same object back at the restricted solution must make the
                 # check report the instability, along with a normalized direction out
-                # of the saddle; the check drops the routines the kernel adopted, whose
-                # extension objects are freed with them without the garbage collector
-                adopted = weakref.ref(otr._func)
-                gc.disable()
-                try:
-                    otr.mo_coeff = np.array([rhf.mo_coeff, rhf.mo_coeff])
-                    stable, direction = check_stability_shape(self, otr)
-                    freed = adopted() is None
-                finally:
-                    gc.enable()
-                self.assertTrue(freed)
+                # of the saddle
+                otr.mo_coeff = np.array([rhf.mo_coeff, rhf.mo_coeff])
+                stable, direction = check_stability_shape(self, otr)
                 self.assertFalse(stable)
                 self.assertAlmostEqual(float(np.linalg.norm(direction)), 1.0, 8)
 
@@ -1205,11 +1284,30 @@ class SCFTests(unittest.TestCase):
             otr.stability_check()
             self.assertNotIn("not stationary", log.getvalue())
 
+        # in the OAO basis, the solver takes the root mean square gradient over the OAO
+        # parameters, which also hold the occupied-occupied and virtual-virtual
+        # rotations, whose gradient vanishes, so the check accepts a gradient of the
+        # occupied-virtual rotations between the thresholds of both bases only there
+        loose = to_otr(scf.RHF(mol))
+        loose.conv_tol = 1e-3
+        loose.kernel()
+        grad_rms = gradient_rms(loose)
+        n_param_oao = mol.nao * (mol.nao - 1) // 2
+        ratio = np.sqrt(loose.n_param / n_param_oao)
+        for oao in (False, True):
+            with self.subTest(oao=oao):
+                otr = to_otr(scf.RHF(mol))
+                otr.mo_coeff, otr.mo_occ = loose.mo_coeff, loose.mo_occ
+                otr.oao = oao
+                otr.conv_tol = grad_rms * (1 + ratio) / 2
+                with capture_warnings(otr) as log:
+                    otr.stability_check()
+                self.assertEqual("not stationary" in log.getvalue(), not oao)
+
     def test_stability_check_examines_the_current_occupations(self) -> None:
         # the check examines the density of the current occupations and their
         # occupied-virtual rotations, which with symmetry are those between orbitals of
-        # the same irrep, also when the occupations are assigned after the kernel; ROHF
-        # adopts no routines from the extension factories
+        # the same irrep, also when the occupations are assigned after the kernel
         for cls, molecule in product((scf.RHF, scf.ROHF), (mol, mol_sym)):
             with self.subTest(cls=cls.__name__, symmetry=molecule.symmetry):
                 otr = to_otr(cls(molecule))
@@ -1236,6 +1334,102 @@ class SCFTests(unittest.TestCase):
                     ref_grad = ref_grad[(orbsym[~occ][:, None] == orbsym[occ]).ravel()]
                 self.assertAlmostEqual(func, ref.energy_tot(dm), 9)
                 np.testing.assert_allclose(grad, 2 * ref_grad, atol=1e-8)
+
+    def test_stability_check_follows_the_hamiltonian(self) -> None:
+        # the check examines the orbitals and occupations the object holds with the
+        # energy, gradient and Hessian a new object holding them evaluates for the
+        # current Hamiltonian, rather than with the potential the last check built; a
+        # grid changed in place takes effect without a reset, whereas a new geometry
+        # needs one, which also discards the in-core integrals and the integral
+        # screening of direct SCF of this object, which the responses use
+        def direct_rhf(m: gto.Mole) -> scf.hf.RHF:
+            rhf = scf.RHF(m)
+            rhf._is_mem_enough = lambda: False
+            return rhf
+
+        def roks(m: gto.Mole) -> dft.roks.ROKS:
+            return dft.ROKS(m, xc="pbe")
+
+        for name, make, molecule, change in (
+            ("RHF", scf.RHF, mol, "geometry"),
+            ("RHF in direct SCF", direct_rhf, mol, "geometry"),
+            ("ROKS", roks, mol_open, "grid"),
+        ):
+            with self.subTest(case=name, change=change):
+                # a first check builds the potential at the orbitals the kernel left
+                changed = molecule.copy()
+                otr = to_otr(make(changed))
+                otr.kernel()
+                otr.stability_check()
+
+                if change == "geometry":
+                    changed.set_geom_(1.1 * changed.atom_coords(), unit="Bohr")
+                    otr.reset(changed)
+                ref = to_otr(make(changed))
+                if change == "grid":
+                    for obj in (otr, ref):
+                        obj.grids.level = 0
+                        obj.grids.build()
+                ref.mo_coeff, ref.mo_occ = otr.mo_coeff, otr.mo_occ
+                for obj in (otr, ref):
+                    with capture_warnings(obj) as log:
+                        check_stability_shape(self, obj)
+                    self.assertIn("not stationary", log.getvalue())
+
+                results = []
+                for obj in (otr, ref):
+                    grad, h_diag = grad_and_h_diag(obj)
+                    func, hess_x = obj._update_orbs(np.zeros(obj.n_param), grad, h_diag)
+                    hess = np.empty((obj.n_param, obj.n_param))
+                    for column, unit_vector in zip(hess.T, np.eye(obj.n_param)):
+                        hess_x(unit_vector, column)
+                    results.append((func, grad, hess))
+                (func, grad, hess), (ref_func, ref_grad, ref_hess) = results
+                self.assertAlmostEqual(func, ref_func, 9)
+                np.testing.assert_allclose(grad, ref_grad, atol=1e-8)
+                np.testing.assert_allclose(hess, ref_hess, atol=1e-8)
+
+    def test_callbacks_replaced_by_the_extensions_are_kept(self) -> None:
+        # the MO and the OAO extensions replace the preconditioner and the extra trial
+        # vectors set on the object in the kernel, which is warned about, and apply its
+        # projection; the object keeps all of them, which a stability check after the
+        # kernel uses
+        calls: List[str] = []
+
+        def precond(residual: np.ndarray, mu: float, out: np.ndarray) -> None:
+            calls.append("precond")
+            out[:] = residual
+
+        def get_extra_trial_vectors(trial_vectors: np.ndarray) -> None:
+            calls.append("get_extra_trial_vectors")
+            trial_vectors[:] = 0.0
+
+        def project(vector: np.ndarray) -> None:
+            calls.append("project")
+
+        for oao in (False, True):
+            with self.subTest(oao=oao):
+                otr = to_otr(scf.RHF(mol))
+                otr.oao = oao
+                otr.precond = precond
+                otr.stability_get_extra_trial_vectors = get_extra_trial_vectors
+                otr.project = project
+                calls.clear()
+                with capture_warnings(otr) as log:
+                    otr.kernel()
+                self.assertIn(
+                    "precond, stability_get_extra_trial_vectors set on this object are "
+                    "not used by the kernel",
+                    log.getvalue(),
+                )
+                self.assertTrue(otr.converged)
+                self.assertEqual(set(calls), {"project"})
+
+                calls.clear()
+                otr.stability_check()
+                self.assertEqual(
+                    set(calls), {"precond", "get_extra_trial_vectors", "project"}
+                )
 
     def test_energy_option_assigned_after_conversion_is_reported(self) -> None:
         # the PySCF object passed to to_otr evaluates the energy and the gradient, so

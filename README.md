@@ -248,20 +248,41 @@ mf.kernel()
 stable, direction = mf.stability_check()
 ```
 
-For complex orbitals, the direction holds the real parts of the rotations followed by
-their imaginary parts. The ROHF Hessian of PySCF 2.14 and earlier is approximate also
-at a stationary point, so that the check of an ROHF point can misjudge curvatures close
-to zero there. Note that the solver escapes saddle points on its own, so a converged
-result is normally already a minimum.
+For the mean-field objects, the check uses the exact Hessian of the occupied-virtual
+rotations of the orbitals they hold, also after a kernel in the OAO basis or with
+`qn_method`, and the direction holds these rotations; for complex orbitals, the real
+parts of the rotations followed by their imaginary parts. The ROHF Hessian of
+PySCF 2.14 and earlier is approximate also at a stationary point, so that the check of
+an ROHF point can misjudge curvatures close to zero there. Note that the solver escapes
+saddle points on its own, so a converged result is normally already a minimum.
 
 ## Diagnostics
 
-Each object counts the work the solver asked it for, over its whole lifetime; an
-orbital update is a Fock build for SCF and an integral transformation for CASSCF:
+Each object counts the work the solver and the stability check asked it for, over its
+whole lifetime; an orbital update is a Fock build for SCF and an integral
+transformation for CASSCF:
 
 ```python
-mf.n_update_orbs     # orbital updates
-mf.n_hess_x          # Hessian linear transformations
+mf.n_update_orbs       # orbital updates that move the orbitals
+mf.n_hess_x            # Hessian linear transformations of the solver
+mf.n_hess_x_stability  # Hessian linear transformations of stability checks
+```
+
+The first update of a kernel, at its starting point, is counted as well, whereas an
+update at the point the last one reached, as at the start of a stability check after a
+kernel, is not. `n_hess_x` counts exact and approximate (`qn_method`) Hessian linear
+transformations alike. The stability check the solver runs upon convergence counts
+towards `n_hess_x_stability` for mean-field objects, which hand it the exact Hessian
+when `stability` is set or `qn_method` turns it on, and towards `n_hess_x` otherwise.
+
+Mean-field objects also count their two-electron (Coulomb and exchange) builds:
+
+```python
+mf.n_jk_update              # effective potentials at points the optimization moves to
+mf.n_jk_energy              # effective potentials at trial points it does not take
+mf.n_jk_response            # responses of exact Hessian linear transformations
+mf.n_jk_response_stability  # the part of n_jk_response from stability checks
+mf.n_jk                     # n_jk_update + n_jk_energy + n_jk_response
 ```
 
 ## Testing
