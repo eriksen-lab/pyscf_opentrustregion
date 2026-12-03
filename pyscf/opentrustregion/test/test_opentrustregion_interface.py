@@ -817,10 +817,10 @@ class SCFTests(unittest.TestCase):
 
     def test_density_qn(self) -> None:
         # every density QN method reaches the minimum of RHF and UHF in the MO and the
-        # OAO basis with an approximate Hessian, which needs no response builds, while
-        # the stability check the kernel turns on for it builds them for the exact
-        # Hessian; a method of no extension, and multisecant SR1 for a functional with
-        # a negative fraction of exact exchange, are rejected before the kernel starts
+        # OAO basis with an approximate Hessian, which needs no response builds, and
+        # the solver runs no stability check unless stability is set; a method of no
+        # extension, and multisecant SR1 for a functional with a negative fraction of
+        # exact exchange, are rejected before the kernel starts
         for (name, make, molecule), oao, qn_method in product(
             (("RHF", scf.RHF, mol), ("UHF", scf.UHF, mol_open)),
             (False, True),
@@ -830,8 +830,8 @@ class SCFTests(unittest.TestCase):
                 otr = self._check(
                     make(molecule), make(molecule), oao=oao, qn_method=qn_method
                 )
-                self.assertGreater(otr.n_jk_response_stability, 0)
-                self.assertEqual(otr.n_jk_response, otr.n_jk_response_stability)
+                self.assertEqual(otr.n_jk_response, 0)
+                self.assertEqual(otr.n_hess_x_stability, 0)
         otr = to_otr(scf.RHF(mol))
         otr.qn_method = "sr1"
         self.assertRaises(ValueError, otr.kernel)
@@ -841,6 +841,27 @@ class SCFTests(unittest.TestCase):
         self.assertRaises(NotImplementedError, otr.kernel)
         self.assertEqual(otr.n_update_orbs, 0)
         self.assertEqual(otr.n_jk, 0)
+
+    def test_density_qn_warns_about_a_loose_convergence_threshold(self) -> None:
+        # with an approximate Hessian, the kernel warns about a convergence threshold
+        # looser than the recommended one, the solver's default among them, unless the
+        # stability check examines the converged point, whereas the exact Hessian
+        # needs no warning
+        for qn_method, settings, warns in (
+            ("ms_sr1", {}, True),
+            ("ms_sr1", {"conv_tol": 1e-8}, False),
+            ("ms_sr1", {"stability": True}, False),
+            (None, {}, False),
+        ):
+            with self.subTest(qn_method=qn_method, **settings):
+                otr = to_otr(scf.RHF(mol))
+                otr.qn_method = qn_method
+                for name, value in settings.items():
+                    setattr(otr, name, value)
+                with capture_warnings(otr) as log:
+                    otr.kernel()
+                self.assertTrue(otr.converged)
+                self.assertEqual("is looser than" in log.getvalue(), warns)
 
     def test_stability_check_of_the_solver(self) -> None:
         # the stability check the solver runs upon convergence uses the exact Hessian

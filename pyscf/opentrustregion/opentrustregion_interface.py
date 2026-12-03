@@ -143,6 +143,10 @@ density_qn_setting_fields = setting_fields(DensityQNSettingsC)
 # space of the density matrices
 density_qn_methods = ("ms_sr1", "arh", "sym_arh", "ms_psb", "ms_sp")
 
+# the loosest convergence threshold of the root mean square gradient for which the
+# kernel does not warn when an approximate Hessian is used without a stability check
+approx_hess_conv_tol = 1e-8
+
 # PySCF uses these field names itself, so their values are inherited from PySCF rather
 # than chosen for the solver and must not silently override the solver's own defaults
 solver_settings_shadowed_by_pyscf = ("conv_tol",)
@@ -1661,10 +1665,21 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         if self.oao:
             self.n_param = self._n_param_oao()
 
-        # turn on the stability check of the solver for approximate Hessians, unless
-        # stability was set on this object, for this solve only
-        if "stability" not in vars(self) and density_qn:
-            settings.stability = True
+        # without a stability check, a point converged loosely with an approximate
+        # Hessian may not be a minimum, for example since its history has not sampled
+        # a negative curvature yet
+        if (
+            density_qn
+            and not settings.stability
+            and settings.conv_tol > approx_hess_conv_tol
+        ):
+            lib.logger.warn(
+                self,
+                f"conv_tol = {settings.conv_tol:.1e} is looser than "
+                f"{approx_hess_conv_tol:.0e}, so the point converged with the "
+                "approximate Hessian of qn_method may not be a minimum. Tighten "
+                "conv_tol or set stability = True.",
+            )
 
         # without parameters, as when symmetry forbids every rotation, the orbitals are
         # stationary already, so neither an extension object is built nor the solver
@@ -1736,9 +1751,10 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             solver_update_orbs = update_orbs
 
             # set the exact Hessian linear transformation for the stability check of
-            # the solver, obtained once at the starting orbitals, since it follows the
-            # orbitals as they move, for density QN, whose approximate Hessian the
-            # check must not use, while the exact Hessian of the solver checks itself
+            # the solver, if stability is set, obtained once at the starting orbitals,
+            # since it follows the orbitals as they move, for density QN, whose
+            # approximate Hessian the check must not use, while the exact Hessian of
+            # the solver checks itself
             if settings.stability and density_qn:
                 kappa = np.zeros(self.n_param, dtype=np.float64)
                 grad = np.empty(self.n_param, dtype=np.float64)
