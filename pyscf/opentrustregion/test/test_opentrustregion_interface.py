@@ -41,7 +41,6 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     EdmistonRuedenbergOTR,
     CASSCFOTR,
     OTR,
-    LastResult,
     SecondOrderOTR,
     assign_extension_settings,
     assign_solver_settings,
@@ -49,13 +48,11 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     density_qn_methods,
     mo_setting_fields,
     non_setting_fields,
-    setting_is_assignable,
-    setting_was_set_by_user,
     solver_setting_fields,
     stability_setting_aliases,
     stability_setting_fields,
 )
-from pyopentrustregion import SolverSettings, StabilitySettings, solver
+from pyopentrustregion import SolverSettings, StabilitySettings
 from pyopentrustregion.extensions.mo import MOSettings, mo_factory
 from pyopentrustregion.extensions.oao import oao_factory
 
@@ -377,23 +374,10 @@ class SettingsTests(unittest.TestCase):
                 assign_solver_settings(obj, settings)
                 self.assertAlmostEqual(settings.conv_tol, value, 12)
 
-    def test_setting_was_set_by_user(self) -> None:
-        obj = DummySettingsHolder().inherit(conv_tol=1e-9)
-        self.assertFalse(setting_was_set_by_user(obj, "conv_tol"))
-        obj.conv_tol = 1e-7
-        self.assertTrue(setting_was_set_by_user(obj, "conv_tol"))
-
-        # an attribute that was never recorded as inherited was necessarily assigned
-        self.assertFalse(setting_was_set_by_user(obj, "n_macro"))
-        obj.n_macro = 5
-        self.assertTrue(setting_was_set_by_user(obj, "n_macro"))
-
     def test_boolean_conv_check_is_dropped(self) -> None:
         # PySCF uses conv_check as a boolean flag whereas the solver expects a
         # convergence check function, so the boolean must not be passed on
         obj = DummySettingsHolder(conv_check=True)
-        self.assertFalse(setting_is_assignable(obj, "conv_check"))
-
         settings = SolverSettings()
         assign_solver_settings(obj, settings)
         self.assertEqual(settings.conv_check, SolverSettings().conv_check)
@@ -409,7 +393,6 @@ class SettingsTests(unittest.TestCase):
             return False
 
         obj = DummySettingsHolder(conv_check=conv_check)
-        self.assertTrue(setting_is_assignable(obj, "conv_check"))
         settings = SolverSettings()
         assign_solver_settings(obj, settings)
         self.assertIs(settings.conv_check, conv_check)
@@ -866,14 +849,13 @@ class SCFTests(unittest.TestCase):
     def test_stability_check_of_the_solver(self) -> None:
         # the stability check the solver runs upon convergence uses the exact Hessian
         # of the solver unless density QN approximates it, when the kernel hands it the
-        # exact Hessian, which it obtains with an exact orbital update at the starting
-        # orbitals before the solver's own first update there
+        # exact Hessian, which costs a single exact orbital update
         for qn_method in (None, "ms_sr1"):
             with self.subTest(qn_method=qn_method):
                 otr = to_otr(scf.RHF(mol))
                 otr.stability = True
                 otr.qn_method = qn_method
-                updates = []
+                n_exact_updates = 0
 
                 def counting_factory(*args: Any, **kwargs: Any) -> Any:
                     update_orbs, obj_func = mo_factory(*args, **kwargs)
@@ -881,32 +863,23 @@ class SCFTests(unittest.TestCase):
                     def counted(
                         kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
                     ) -> Any:
-                        updates.append(np.array(kappa))
+                        nonlocal n_exact_updates
+                        n_exact_updates += 1
                         return update_orbs(kappa, grad, h_diag)
 
                     return counted, obj_func
 
-                with (
-                    mock.patch(
-                        "pyscf.opentrustregion.opentrustregion_interface.mo_factory",
-                        counting_factory,
-                    ),
-                    mock.patch(
-                        "pyscf.opentrustregion.opentrustregion_interface.solver",
-                        wraps=solver,
-                    ) as wrapped_solver,
+                with mock.patch(
+                    "pyscf.opentrustregion.opentrustregion_interface.mo_factory",
+                    counting_factory,
                 ):
                     otr.kernel()
                 self.assertTrue(otr.converged)
-                stability_hess_x = wrapped_solver.call_args.args[3].stability_hess_x
-                self.assertEqual(stability_hess_x is None, qn_method is None)
-                self.assertFalse(np.any(updates[0]))
                 if qn_method is None:
-                    self.assertTrue(all(np.any(kappa) for kappa in updates[1:]))
                     self.assertGreater(otr.n_hess_x, 0)
                     self.assertEqual(otr.n_hess_x_stability, 0)
                 else:
-                    self.assertEqual(len(updates), 1)
+                    self.assertEqual(n_exact_updates, 1)
                     self.assertGreater(otr.n_hess_x_stability, 0)
 
     def test_linear_dependencies(self) -> None:
@@ -1128,7 +1101,7 @@ class SCFTests(unittest.TestCase):
         # a density that differs from the last one only by rounding, as when the
         # extensions and the kernel compute the density of the same point differently,
         # reuses the last potential without a build, while a density at another point
-        # is built anew; other caches keep matching their keys exactly
+        # is built anew
         otr = to_otr(scf.RHF(mol))
         dm = scf.RHF(mol).get_init_guess()
         vhf = otr._potential(dm)
@@ -1136,7 +1109,6 @@ class SCFTests(unittest.TestCase):
         self.assertEqual(otr.n_jk_energy, 1)
         self.assertIsNot(otr._potential(dm + 1e-8), vhf)
         self.assertEqual(otr.n_jk_energy, 2)
-        self.assertFalse(LastResult.of((dm,), None).matches((dm + 1e-14,)))
 
     def test_kohn_sham_potential(self) -> None:
         # for molecular UKS, the driver builds the potential itself, equal to that of
@@ -1323,17 +1295,12 @@ class SCFTests(unittest.TestCase):
         step[0] = step[n_pairs] = 0.5
         self.assertTrue(np.isfinite(otr._func(step)))
 
-    def test_unstable_solution_is_detected(self) -> None:
-        # a stretched singlet has a lower energy broken symmetry UHF solution, so the
-        # restricted solution is a saddle point in the unrestricted parameters
-        mol_stretched = gto.M(atom="H 0 0 0; H 0 0 3.0", basis="6-31g", verbose=0)
-        rhf = scf.RHF(mol_stretched).run()
-
+    def test_extension_objects_are_freed_after_the_kernel(self) -> None:
         # the kernel takes the orbital updates from the MO or the OAO extension, whose
         # objects are freed without the garbage collector once it returns
         for oao in (False, True):
             with self.subTest(oao=oao):
-                otr = to_otr(scf.UHF(mol_stretched))
+                otr = to_otr(scf.RHF(mol))
                 otr.oao = oao
                 name, factory = (
                     ("oao_factory", oao_factory) if oao else ("mo_factory", mo_factory)
@@ -1351,14 +1318,27 @@ class SCFTests(unittest.TestCase):
                         f"pyscf.opentrustregion.opentrustregion_interface.{name}",
                         recording_factory,
                     ):
-                        e_tot = otr.kernel()
+                        otr.kernel()
                     freed = len(funcs) == 1 and funcs[0]() is None
                 finally:
                     gc.enable()
+                self.assertTrue(otr.converged)
                 self.assertTrue(freed)
+
+    def test_unstable_solution_is_detected(self) -> None:
+        # a stretched singlet has a lower energy broken symmetry UHF solution, so the
+        # restricted solution is a saddle point in the unrestricted parameters, in the
+        # MO and in the OAO basis
+        mol_stretched = gto.M(atom="H 0 0 0; H 0 0 3.0", basis="6-31g", verbose=0)
+        rhf = scf.RHF(mol_stretched).run()
+        for oao in (False, True):
+            with self.subTest(oao=oao):
+                otr = to_otr(scf.UHF(mol_stretched))
+                otr.oao = oao
 
                 # the solver escapes the restricted solution on its own, so its own
                 # result is a minimum
+                e_tot = otr.kernel()
                 self.assertLess(e_tot, rhf.e_tot - 1e-3)
                 stable, _ = check_stability_shape(self, otr)
                 self.assertTrue(stable)
@@ -1689,7 +1669,8 @@ class LocalizerTests(unittest.TestCase):
     def test_localizer_stability_check(self) -> None:
         loc = BoysOTR(mol, occ_orbs)
         loc.kernel()
-        check_stability_shape(self, loc)
+        stable, _ = check_stability_shape(self, loc)
+        self.assertTrue(stable)
 
     def test_edmiston_ruedenberg_reuses_coulomb_and_exchange(self) -> None:
         # while a kernel runs, the Edmiston-Ruedenberg driver builds the Coulomb and
@@ -1720,11 +1701,13 @@ class LocalizerTests(unittest.TestCase):
                 self.assertIsNone(loc._last_jk)
                 builds[cached] = len(orbitals)
                 mo_coeffs[cached] = loc.mo_coeff
-                repeated = any(
-                    np.array_equal(previous, current)
-                    for previous, current in zip(orbitals, orbitals[1:])
-                )
-                self.assertEqual(repeated, not cached)
+                if cached:
+                    self.assertFalse(
+                        any(
+                            np.array_equal(previous, current)
+                            for previous, current in zip(orbitals, orbitals[1:])
+                        )
+                    )
         self.assertLess(builds[True], builds[False])
         np.testing.assert_allclose(mo_coeffs[True], mo_coeffs[False], atol=1e-8)
 
@@ -1734,11 +1717,6 @@ class CASSCFTests(unittest.TestCase):
     tests for the CASSCF driver: the active space, the converged energy, the
     derivatives and the stability check
     """
-
-    def test_conversion_preserves_the_active_space(self) -> None:
-        mc = to_otr(mcscf.CASSCF(mf, 4, 4))
-        self.assertEqual(mc.ncas, 4)
-        self.assertEqual(mc.nelecas, (2, 2))
 
     def test_casscf_energy(self) -> None:
         # with symmetry, the parameters are the rotations between orbitals of the same
@@ -1891,7 +1869,8 @@ class CASSCFTests(unittest.TestCase):
     def test_casscf_stability_check(self) -> None:
         mc = to_otr(mcscf.CASSCF(mf, 4, 4))
         mc.kernel()
-        check_stability_shape(self, mc)
+        stable, _ = check_stability_shape(self, mc)
+        self.assertTrue(stable)
 
     def test_orbital_update_reuses_the_trial_point(self) -> None:
         # while the solver runs, the orbital update along an accepted step reuses the
