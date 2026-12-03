@@ -1291,6 +1291,25 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         nao = self._scf.mol.nao
         return n_particle * nao * (nao - 1) // 2
 
+    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        this function returns the occupations and the natural orbitals of the density
+        matrix, of each spin for UHF, which define the orbitals after the OAO extension
+        optimized the density matrices
+        """
+        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
+        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
+        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
+        dm_orth = s_sqrt @ self.dm @ s_sqrt
+        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
+
+        # PySCF orders the orbitals with the occupied ones first, so the natural
+        # orbitals are taken in decreasing occupation, which is rounded to a
+        # nonnegative integer
+        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
+        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
+        return mo_occ, mo_coeff
+
     def _n_param_conv(self) -> int:
         """
         this function returns the number of parameters over which the solver of the
@@ -1971,25 +1990,6 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
 
         return self._scf.energy_tot(dm_total, self.h1e, veff)
 
-    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        this function returns the occupations and the natural orbitals of the density
-        matrix, which define the orbitals after the OAO extension optimized the density
-        matrix
-        """
-        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
-        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
-        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
-        dm_orth = s_sqrt @ self.dm @ s_sqrt
-        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
-
-        # PySCF orders the orbitals with the occupied ones first, so the natural
-        # orbitals are taken in decreasing occupation, which is rounded to a
-        # nonnegative integer
-        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
-        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
-        return mo_occ, mo_coeff
-
 
 class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
     """
@@ -2189,25 +2189,6 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             fock[:, :, :] = self._scf.get_fock(self.h1e, self.s1e, veff, dm)
 
         return self._scf.energy_tot(dm, self.h1e, veff)
-
-    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        this function returns the occupations and the natural orbitals of the density
-        matrix of each spin, which define the orbitals after the OAO extension
-        optimized the density matrices
-        """
-        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
-        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
-        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
-        dm_orth = s_sqrt @ self.dm @ s_sqrt
-        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
-
-        # PySCF orders the orbitals with the occupied ones first, so the natural
-        # orbitals are taken in decreasing occupation, which is rounded to a
-        # nonnegative integer
-        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
-        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
-        return mo_occ, mo_coeff
 
 
 class GHFOTR(SecondOrderOTR, newton_ah._SecondOrderGHF):
