@@ -168,6 +168,10 @@ s_gek_setting_fields = setting_fields(SGEKSettingsC)
 density_qn_methods = ("ms_sr1", "arh", "sym_arh", "ms_psb", "ms_sp")
 rotation_qn_methods = ("sr1", "bfgs")
 
+# the loosest convergence threshold of the root mean square gradient for which the
+# kernel does not warn when an approximate Hessian is used without a stability check
+approx_hess_conv_tol = 1e-8
+
 # PySCF uses these field names itself, so their values are inherited from PySCF rather
 # than chosen for the solver and must not silently override the solver's own defaults
 solver_settings_shadowed_by_pyscf = ("conv_tol",)
@@ -522,18 +526,33 @@ class OTR:
             self.n_param, update_orbs, obj_func, settings, state, rotation_qn_settings
         )
 
+    def _warn_about_loose_conv_tol(self, settings: SolverSettings) -> None:
+        """
+        this function warns about a convergence threshold looser than the recommended
+        one, approx_hess_conv_tol, for a solve with an approximate Hessian without a
+        stability check, since a point converged loosely with an approximate Hessian
+        may not be a minimum, for example since its history has not sampled a negative
+        curvature yet
+        """
+        if not settings.stability and settings.conv_tol > approx_hess_conv_tol:
+            lib.logger.warn(
+                self,
+                f"conv_tol = {settings.conv_tol:.1e} is looser than "
+                f"{approx_hess_conv_tol:.0e}, so the point converged with an "
+                "approximate Hessian may not be a minimum. Tighten conv_tol or set "
+                "stability = True.",
+            )
+
     def _solve_rotation_qn(self) -> None:
         """
         this function runs the solver from the current point with the rotation QN
-        orbital update and objective function, which for this solve also turns on the
-        stability check of the solver unless stability was set on this object, which
-        then checks a minimum with the exact Hessian
+        orbital update and objective function, whose stability check, if stability is
+        set, checks a minimum with the exact Hessian
         """
         settings = SolverSettings()
         assign_solver_settings(self, settings)
         state = SolverState()
-        if "stability" not in vars(self):
-            settings.stability = True
+        self._warn_about_loose_conv_tol(settings)
         update_orbs, obj_func = self._rotation_qn(
             settings, state, self._update_orbs, self._func
         )
@@ -2106,10 +2125,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         if self.oao:
             self.n_param = self._n_param_oao()
 
-        # turn on the stability check of the solver for approximate Hessians, unless
-        # stability was set on this object, for this solve only
-        if "stability" not in vars(self) and (qn_method is not None or self.s_gek):
-            settings.stability = True
+        # warn about a loose convergence threshold for approximate Hessians
+        if qn_method is not None or self.s_gek:
+            self._warn_about_loose_conv_tol(settings)
 
         # without parameters, as when symmetry forbids every rotation, the orbitals are
         # stationary already, so neither an extension object is built nor the solver
@@ -2184,10 +2202,10 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             solver_update_orbs = update_orbs
 
             # set the exact Hessian linear transformation for the stability check of
-            # the solver, obtained once at the starting orbitals, since it follows the
-            # orbitals as they move, for density QN, rotation QN and S-GEK, whose
-            # approximate Hessians the check must not use, while the exact Hessian of
-            # the solver checks itself
+            # the solver, if stability is set, obtained once at the starting orbitals,
+            # since it follows the orbitals as they move, for density QN, rotation QN
+            # and S-GEK, whose approximate Hessians the check must not use, while the
+            # exact Hessian of the solver checks itself
             if settings.stability and (qn_method is not None or self.s_gek):
                 kappa = np.zeros(self.n_param, dtype=np.float64)
                 grad = np.empty(self.n_param, dtype=np.float64)
@@ -3456,8 +3474,9 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
         """
         this function returns the energy, the orbitals, the eigenstates, the integrals
         and the rotations of the eigenstates at a step from the current orbitals and CI
-        vectors, evaluated once for the last step, so that the gradient there reuses
-        the integrals the energy needed
+        vectors, evaluated once for the last step, so that the gradient there and the
+        orbital update along an accepted step reuse what the objective function
+        computed there
         """
         key = self._trial_key(x)
         if not self._last_trial.matches(key):
@@ -3564,21 +3583,16 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
     ) -> Tuple[float, OTRHessX]:
         """
         this function moves the orbitals and CI vectors by a step and returns the
-        energy, its gradient, Hessian diagonal and Hessian linear transformation there,
-        dropping the last trial point, which the new point replaces, before it
-        transforms the integrals
+        energy, its gradient, Hessian diagonal and Hessian linear transformation there
         """
         self._moves(x)
-        self._last_trial = LastResult()
-        u = ciah.expmat(self.unpack_uniq_var(x[: self.n_param_orb]))
-        self.mo_coeff = self.rotate_mo(self.mo_coeff, u)
-        eris = self.ao2mo(self.mo_coeff)
 
         # the states move on as the eigenstates within the space the displaced CI
-        # vectors span, at which gen_g_hop's derivatives are those of the energy
-        energy, states, rotations = self._eigenstates(
-            self.mo_coeff, self._displaced_ci(x), eris
-        )
+        # vectors span, at which gen_g_hop's derivatives are those of the energy; the
+        # point is that of the last trial point for an accepted step, which is dropped
+        # once it is the current point
+        energy, self.mo_coeff, states, eris, rotations = self._trial_point(x)
+        self._last_trial = LastResult()
         self.ci = states[0] if isinstance(self.ci, np.ndarray) else states
         self._update_rotations = LastResult.of((x,), rotations)
 

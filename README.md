@@ -116,10 +116,12 @@ share it. To approximate the Hessian on purpose with a coarser grid,
 For RHF and UHF and their Kohn–Sham counterparts, `qn_method` replaces the exact Hessian
 by a quasi-Newton approximation built from the density matrices of earlier iterations,
 which needs no response builds: `"ms_sr1"`, which we recommend, `"arh"`, `"sym_arh"`,
-`"ms_psb"` or `"ms_sp"`. A converged point is then checked with the exact Hessian,
-unless `stability` is set on the object. `oao = True` parameterizes the orbitals in the
-orthogonalized AO basis instead of the MO basis, with or without `qn_method`. The
-settings of these extensions are set as attributes as well, with the names in the
+`"ms_psb"` or `"ms_sp"`. A loosely converged point may then not be a minimum, so the
+kernel warns if `conv_tol` exceeds `1e-8`, unless `stability = True` checks the
+converged point with the exact Hessian, which needs response builds. `oao = True`
+parameterizes the orbitals in the orthogonalized AO basis instead of the MO basis, with
+or without `qn_method`. The settings of these extensions are set as attributes as well,
+with the names in the
 [OpenTrustRegion README](https://github.com/eriksen-lab/opentrustregion#optional-extensions),
 which also describes the methods. Neither is available for ROHF, GHF, X2C, complex
 orbitals and periodic systems, nor density QN for objects with a solvent model or the
@@ -277,8 +279,8 @@ towards `n_hess_x_stability` for objects with `qn_method` and mean-field objects
 Mean-field objects also count their two-electron (Coulomb and exchange) builds:
 
 ```python
-mf.n_jk_update              # effective potentials at points the optimization moves to
-mf.n_jk_energy              # effective potentials at trial points it does not take
+mf.n_jk_update              # effective potentials of orbital updates
+mf.n_jk_energy              # effective potentials at trial points the optimization does not take
 mf.n_jk_response            # responses of exact Hessian linear transformations
 mf.n_jk_response_stability  # the part of n_jk_response from stability checks
 mf.n_jk                     # n_jk_update + n_jk_energy + n_jk_response

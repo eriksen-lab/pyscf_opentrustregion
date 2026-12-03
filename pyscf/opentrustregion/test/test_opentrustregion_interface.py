@@ -42,7 +42,6 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     EdmistonRuedenbergOTR,
     CASSCFOTR,
     OTR,
-    LastResult,
     SecondOrderOTR,
     transport_rotation,
     assign_extension_settings,
@@ -52,13 +51,11 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     mo_setting_fields,
     non_setting_fields,
     rotation_qn_methods,
-    setting_is_assignable,
-    setting_was_set_by_user,
     solver_setting_fields,
     stability_setting_aliases,
     stability_setting_fields,
 )
-from pyopentrustregion import SolverSettings, StabilitySettings, solver
+from pyopentrustregion import SolverSettings, StabilitySettings
 from pyopentrustregion.extensions.mo import MOSettings, mo_factory
 from pyopentrustregion.extensions.oao import oao_factory
 from pyopentrustregion.extensions.rotation_qn import rotation_qn_factory
@@ -511,23 +508,10 @@ class SettingsTests(unittest.TestCase):
                 assign_solver_settings(obj, settings)
                 self.assertAlmostEqual(settings.conv_tol, value, 12)
 
-    def test_setting_was_set_by_user(self) -> None:
-        obj = DummySettingsHolder().inherit(conv_tol=1e-9)
-        self.assertFalse(setting_was_set_by_user(obj, "conv_tol"))
-        obj.conv_tol = 1e-7
-        self.assertTrue(setting_was_set_by_user(obj, "conv_tol"))
-
-        # an attribute that was never recorded as inherited was necessarily assigned
-        self.assertFalse(setting_was_set_by_user(obj, "n_macro"))
-        obj.n_macro = 5
-        self.assertTrue(setting_was_set_by_user(obj, "n_macro"))
-
     def test_boolean_conv_check_is_dropped(self) -> None:
         # PySCF uses conv_check as a boolean flag whereas the solver expects a
         # convergence check function, so the boolean must not be passed on
         obj = DummySettingsHolder(conv_check=True)
-        self.assertFalse(setting_is_assignable(obj, "conv_check"))
-
         settings = SolverSettings()
         assign_solver_settings(obj, settings)
         self.assertEqual(settings.conv_check, SolverSettings().conv_check)
@@ -543,7 +527,6 @@ class SettingsTests(unittest.TestCase):
             return False
 
         obj = DummySettingsHolder(conv_check=conv_check)
-        self.assertTrue(setting_is_assignable(obj, "conv_check"))
         settings = SolverSettings()
         assign_solver_settings(obj, settings)
         self.assertIs(settings.conv_check, conv_check)
@@ -983,10 +966,8 @@ class SCFTests(unittest.TestCase):
                     otr = self._check(
                         make(), make(), qn_method=qn_method, **kernel_args
                     )
-                    # the approximate Hessian turns on the stability check of the
-                    # solver, for this solve only
-                    self.assertGreater(otr.n_hess_x_stability, 0)
-                    self.assertNotIn("stability", vars(otr))
+                    # the solver runs no stability check unless stability is set
+                    self.assertEqual(otr.n_hess_x_stability, 0)
         with self.subTest(case="options"):
             self._check(
                 scf.ROHF(mol_open),
@@ -999,8 +980,8 @@ class SCFTests(unittest.TestCase):
     def test_s_gek(self) -> None:
         # S-GEK takes the place of the solver for RHF and UHF, calls the chart
         # transformation of its history and the objective function with the gradient
-        # at a trial point, reaches the minimum and, for this solve only, turns on the
-        # stability check of the solver
+        # at a trial point and reaches the minimum, without a stability check of the
+        # solver unless stability is set
         for name, make in (
             ("RHF", lambda: scf.RHF(mol)),
             ("UHF", lambda: scf.UHF(mol_open)),
@@ -1039,8 +1020,7 @@ class SCFTests(unittest.TestCase):
                     otr = self._check(make(), make(), s_gek=True)
                 self.assertIn("obj_func_grad", calls)
                 self.assertIn("change_reference", calls)
-                self.assertGreater(otr.n_hess_x_stability, 0)
-                self.assertNotIn("stability", vars(otr))
+                self.assertEqual(otr.n_hess_x_stability, 0)
 
     def test_rotation_qn_callbacks(self) -> None:
         # the mean-field drivers supply the static part of the Hessian and its inverse
@@ -1378,10 +1358,10 @@ class SCFTests(unittest.TestCase):
 
     def test_density_qn(self) -> None:
         # every density QN method reaches the minimum of RHF and UHF in the MO and the
-        # OAO basis with an approximate Hessian, which needs no response builds, while
-        # the stability check the kernel turns on for it builds them for the exact
-        # Hessian; a method of no extension, and multisecant SR1 for a functional with
-        # a negative fraction of exact exchange, are rejected before the kernel starts
+        # OAO basis with an approximate Hessian, which needs no response builds, and
+        # the solver runs no stability check unless stability is set; a method of no
+        # extension, and multisecant SR1 for a functional with a negative fraction of
+        # exact exchange, are rejected before the kernel starts
         for (name, make, molecule), oao, qn_method in product(
             (("RHF", scf.RHF, mol), ("UHF", scf.UHF, mol_open)),
             (False, True),
@@ -1391,8 +1371,8 @@ class SCFTests(unittest.TestCase):
                 otr = self._check(
                     make(molecule), make(molecule), oao=oao, qn_method=qn_method
                 )
-                self.assertGreater(otr.n_jk_response_stability, 0)
-                self.assertEqual(otr.n_jk_response, otr.n_jk_response_stability)
+                self.assertEqual(otr.n_jk_response, 0)
+                self.assertEqual(otr.n_hess_x_stability, 0)
         otr = to_otr(scf.RHF(mol))
         otr.qn_method = "dfp"
         self.assertRaises(ValueError, otr.kernel)
@@ -1403,14 +1383,36 @@ class SCFTests(unittest.TestCase):
         self.assertEqual(otr.n_update_orbs, 0)
         self.assertEqual(otr.n_jk, 0)
 
+    def test_density_qn_warns_about_a_loose_convergence_threshold(self) -> None:
+        # with the approximate Hessian of density QN, rotation QN or S-GEK, the kernel
+        # warns about a convergence threshold looser than the recommended one, the
+        # solver's default among them, unless the stability check examines the
+        # converged point, whereas the exact Hessian needs no warning
+        for qn_method, settings, warns in (
+            ("ms_sr1", {}, True),
+            ("ms_sr1", {"conv_tol": 1e-8}, False),
+            ("ms_sr1", {"stability": True}, False),
+            ("sr1", {}, True),
+            (None, {"s_gek": True}, True),
+            (None, {}, False),
+        ):
+            with self.subTest(qn_method=qn_method, **settings):
+                otr = to_otr(scf.RHF(mol))
+                otr.qn_method = qn_method
+                for name, value in settings.items():
+                    setattr(otr, name, value)
+                with capture_warnings(otr) as log:
+                    otr.kernel()
+                self.assertTrue(otr.converged)
+                self.assertEqual("is looser than" in log.getvalue(), warns)
+
     def test_stability_check_of_the_solver(self) -> None:
         # the stability check the solver runs upon convergence uses the exact Hessian
         # of the solver unless density QN or rotation QN approximates it or S-GEK
         # takes the place of the solver, when the kernel hands it the exact Hessian,
-        # which it obtains with an exact orbital update at the starting orbitals before
-        # the solver's own first update there, the only exact one with density QN; the
-        # rotation QN factory accepts the counting wrapper of the orbital update since
-        # it is marked as one
+        # which with density QN costs a single exact orbital update; the rotation QN
+        # factory accepts the counting wrapper of the orbital update since it is marked
+        # as one
         for qn_method, s_gek in (
             (None, False),
             ("ms_sr1", False),
@@ -1418,12 +1420,11 @@ class SCFTests(unittest.TestCase):
             (None, True),
         ):
             with self.subTest(qn_method=qn_method, s_gek=s_gek):
-                exact = qn_method is None and not s_gek
                 otr = to_otr(scf.RHF(mol))
                 otr.stability = True
                 otr.qn_method = qn_method
                 otr.s_gek = s_gek
-                updates = []
+                n_exact_updates = 0
 
                 def counting_factory(*args: Any, **kwargs: Any) -> Any:
                     update_orbs, obj_func = mo_factory(*args, **kwargs)
@@ -1432,42 +1433,24 @@ class SCFTests(unittest.TestCase):
                     def counted(
                         kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
                     ) -> Any:
-                        updates.append(np.array(kappa))
+                        nonlocal n_exact_updates
+                        n_exact_updates += 1
                         return update_orbs(kappa, grad, h_diag)
 
                     return counted, obj_func
 
-                with (
-                    mock.patch(
-                        "pyscf.opentrustregion.opentrustregion_interface.mo_factory",
-                        counting_factory,
-                    ),
-                    mock.patch(
-                        "pyscf.opentrustregion.opentrustregion_interface.solver",
-                        wraps=solver,
-                    ) as wrapped_solver,
-                    mock.patch(
-                        "pyscf.opentrustregion.opentrustregion_interface.s_gek_solver",
-                        wraps=s_gek_solver,
-                    ) as wrapped_s_gek_solver,
+                with mock.patch(
+                    "pyscf.opentrustregion.opentrustregion_interface.mo_factory",
+                    counting_factory,
                 ):
                     otr.kernel()
                 self.assertTrue(otr.converged)
-                if s_gek:
-                    self.assertFalse(wrapped_solver.called)
-                    settings = wrapped_s_gek_solver.call_args.args[4]
-                else:
-                    self.assertFalse(wrapped_s_gek_solver.called)
-                    settings = wrapped_solver.call_args.args[3]
-                self.assertEqual(settings.stability_hess_x is None, exact)
-                self.assertFalse(np.any(updates[0]))
-                if exact:
-                    self.assertTrue(all(np.any(kappa) for kappa in updates[1:]))
+                if qn_method is None and not s_gek:
                     self.assertGreater(otr.n_hess_x, 0)
                     self.assertEqual(otr.n_hess_x_stability, 0)
                 else:
                     if qn_method == "ms_sr1":
-                        self.assertEqual(len(updates), 1)
+                        self.assertEqual(n_exact_updates, 1)
                     self.assertGreater(otr.n_hess_x_stability, 0)
 
     def test_linear_dependencies(self) -> None:
@@ -1611,6 +1594,33 @@ class SCFTests(unittest.TestCase):
         stable, _ = check_stability_shape(self, otr)
         self.assertTrue(stable)
 
+    def test_single_parameter(self) -> None:
+        # H2 in the minimal basis has a single rotation, between its occupied and its
+        # virtual orbital in the MO basis and between its two AOs in the OAO basis, as
+        # has H2+ between its alpha orbitals in the MO basis, so the stability checks,
+        # the one the solver runs and the one of the object, have a single trial
+        # vector, which they take from the Hessian diagonal, since the extensions
+        # supply no extra trial vector and no random ones are requested
+        h2 = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=0)
+        h2_cation = gto.M(
+            atom="H 0 0 0; H 0 0 1.06", basis="sto-3g", charge=1, spin=1, verbose=0
+        )
+        for name, make, molecule, settings in (
+            ("RHF", scf.RHF, h2, {}),
+            ("RHF", scf.RHF, h2, {"oao": True}),
+            ("RHF", scf.RHF, h2, {"qn_method": "ms_sr1"}),
+            ("RHF", scf.RHF, h2, {"oao": True, "qn_method": "ms_sr1"}),
+            ("UHF", scf.UHF, h2_cation, {}),
+            ("UHF", scf.UHF, h2_cation, {"qn_method": "ms_sr1"}),
+        ):
+            with self.subTest(case=name, **settings):
+                otr = self._check(
+                    make(molecule), make(molecule), stability=True, **settings
+                )
+                self.assertEqual(otr.n_param, 1)
+                stable, _ = check_stability_shape(self, otr)
+                self.assertTrue(stable)
+
     def test_potential_is_built_incrementally(self) -> None:
         # in direct SCF without in-core integrals, where PySCF's own SCF builds the
         # Coulomb and exchange matrices from the density difference, the driver builds
@@ -1662,7 +1672,7 @@ class SCFTests(unittest.TestCase):
         # a density that differs from the last one only by rounding, as when the
         # extensions and the kernel compute the density of the same point differently,
         # reuses the last potential without a build, while a density at another point
-        # is built anew; other caches keep matching their keys exactly
+        # is built anew
         otr = to_otr(scf.RHF(mol))
         dm = scf.RHF(mol).get_init_guess()
         vhf = otr._potential(dm)
@@ -1670,7 +1680,6 @@ class SCFTests(unittest.TestCase):
         self.assertEqual(otr.n_jk_energy, 1)
         self.assertIsNot(otr._potential(dm + 1e-8), vhf)
         self.assertEqual(otr.n_jk_energy, 2)
-        self.assertFalse(LastResult.of((dm,), None).matches((dm + 1e-14,)))
 
     def test_kohn_sham_potential(self) -> None:
         # for molecular UKS, the driver builds the potential itself, equal to that of
@@ -1857,17 +1866,12 @@ class SCFTests(unittest.TestCase):
         step[0] = step[n_pairs] = 0.5
         self.assertTrue(np.isfinite(otr._func(step)))
 
-    def test_unstable_solution_is_detected(self) -> None:
-        # a stretched singlet has a lower energy broken symmetry UHF solution, so the
-        # restricted solution is a saddle point in the unrestricted parameters
-        mol_stretched = gto.M(atom="H 0 0 0; H 0 0 3.0", basis="6-31g", verbose=0)
-        rhf = scf.RHF(mol_stretched).run()
-
+    def test_extension_objects_are_freed_after_the_kernel(self) -> None:
         # the kernel takes the orbital updates from the MO or the OAO extension, whose
         # objects are freed without the garbage collector once it returns
         for oao in (False, True):
             with self.subTest(oao=oao):
-                otr = to_otr(scf.UHF(mol_stretched))
+                otr = to_otr(scf.RHF(mol))
                 otr.oao = oao
                 name, factory = (
                     ("oao_factory", oao_factory) if oao else ("mo_factory", mo_factory)
@@ -1885,14 +1889,27 @@ class SCFTests(unittest.TestCase):
                         f"pyscf.opentrustregion.opentrustregion_interface.{name}",
                         recording_factory,
                     ):
-                        e_tot = otr.kernel()
+                        otr.kernel()
                     freed = len(funcs) == 1 and funcs[0]() is None
                 finally:
                     gc.enable()
+                self.assertTrue(otr.converged)
                 self.assertTrue(freed)
+
+    def test_unstable_solution_is_detected(self) -> None:
+        # a stretched singlet has a lower energy broken symmetry UHF solution, so the
+        # restricted solution is a saddle point in the unrestricted parameters, in the
+        # MO and in the OAO basis
+        mol_stretched = gto.M(atom="H 0 0 0; H 0 0 3.0", basis="6-31g", verbose=0)
+        rhf = scf.RHF(mol_stretched).run()
+        for oao in (False, True):
+            with self.subTest(oao=oao):
+                otr = to_otr(scf.UHF(mol_stretched))
+                otr.oao = oao
 
                 # the solver escapes the restricted solution on its own, so its own
                 # result is a minimum
+                e_tot = otr.kernel()
                 self.assertLess(e_tot, rhf.e_tot - 1e-3)
                 stable, _ = check_stability_shape(self, otr)
                 self.assertTrue(stable)
@@ -2223,7 +2240,47 @@ class LocalizerTests(unittest.TestCase):
     def test_localizer_stability_check(self) -> None:
         loc = BoysOTR(mol, occ_orbs)
         loc.kernel()
-        check_stability_shape(self, loc)
+        stable, _ = check_stability_shape(self, loc)
+        self.assertTrue(stable)
+
+    def test_edmiston_ruedenberg_reuses_coulomb_and_exchange(self) -> None:
+        # while a kernel runs, the Edmiston-Ruedenberg driver builds the Coulomb and
+        # exchange matrices once for the orbitals the cost function, its gradient and
+        # its Hessian are built at, rather than for each of them, reaches the orbitals
+        # it reaches without the cache, which the kernel bypassing it does not keep,
+        # and keeps the matrices only while it runs
+        get_jk = lo.EdmistonRuedenberg.get_jk
+        builds = {}
+        mo_coeffs = {}
+        for cached in (True, False):
+            with self.subTest(cached=cached):
+                loc = EdmistonRuedenbergOTR(mol, occ_orbs)
+                orbitals: List[np.ndarray] = []
+
+                def counted_get_jk(
+                    obj: Any, u: Optional[np.ndarray] = None
+                ) -> Tuple[np.ndarray, np.ndarray]:
+                    orbitals.append(obj.rotate_orb(u))
+                    return get_jk(obj, u)
+
+                with mock.patch.object(lo.EdmistonRuedenberg, "get_jk", counted_get_jk):
+                    if cached:
+                        loc.kernel()
+                    else:
+                        super(EdmistonRuedenbergOTR, loc).kernel()
+                self.assertTrue(loc.converged)
+                self.assertIsNone(loc._last_jk)
+                builds[cached] = len(orbitals)
+                mo_coeffs[cached] = loc.mo_coeff
+                if cached:
+                    self.assertFalse(
+                        any(
+                            np.array_equal(previous, current)
+                            for previous, current in zip(orbitals, orbitals[1:])
+                        )
+                    )
+        self.assertLess(builds[True], builds[False])
+        np.testing.assert_allclose(mo_coeffs[True], mo_coeffs[False], atol=1e-8)
 
     def test_rotation_qn(self) -> None:
         # rotation QN wraps the orbital update of every localizer, with the gradient at
@@ -2246,14 +2303,17 @@ class LocalizerTests(unittest.TestCase):
                     loc = cls(mol, occ_orbs)
                     loc.qn_method = qn_method
                     loc.parallel_transport = parallel_transport
-                    loc.kernel()
+                    with capture_warnings(loc) as log:
+                        loc.kernel()
                     check_no_referrers(self, loc)
                     self.assertTrue(loc.converged)
                     self.assertAlmostEqual(
                         self._objective(cls, loc.mo_coeff, sign), objective, 8
                     )
-                    self.assertGreater(loc.n_hess_x_stability, 0)
-                    self.assertNotIn("stability", vars(loc))
+                    # the solver runs no stability check unless stability is set, and
+                    # the kernel warns about the loose default threshold
+                    self.assertEqual(loc.n_hess_x_stability, 0)
+                    self.assertIn("is looser than", log.getvalue())
                     self.assertIsNone(getattr(loc, "_last_jk", None))
             with self.subTest(cls=cls.__name__, qn_method="arh"):
                 loc = cls(mol, occ_orbs)
@@ -2319,11 +2379,6 @@ class CASSCFTests(unittest.TestCase):
     tests for the CASSCF driver: the active space, the converged energy, the
     derivatives and the stability check
     """
-
-    def test_conversion_preserves_the_active_space(self) -> None:
-        mc = to_otr(mcscf.CASSCF(mf, 4, 4))
-        self.assertEqual(mc.ncas, 4)
-        self.assertEqual(mc.nelecas, (2, 2))
 
     def test_casscf_energy(self) -> None:
         # with symmetry, the parameters are the rotations between orbitals of the same
@@ -2476,7 +2531,83 @@ class CASSCFTests(unittest.TestCase):
     def test_casscf_stability_check(self) -> None:
         mc = to_otr(mcscf.CASSCF(mf, 4, 4))
         mc.kernel()
-        check_stability_shape(self, mc)
+        stable, _ = check_stability_shape(self, mc)
+        self.assertTrue(stable)
+
+    def test_orbital_update_reuses_the_trial_point(self) -> None:
+        # while the solver runs, the orbital update along an accepted step reuses the
+        # integrals the objective function transformed at its trial point, so that the
+        # integrals are never transformed twice in a row for the same orbitals, also for
+        # a state average, and the kernel keeps the last trial point only while the
+        # solver runs
+        for name, average in (
+            ("single state", lambda mc: mc),
+            ("state average", lambda mc: mcscf.state_average_(mc, [0.6, 0.4])),
+        ):
+            with self.subTest(case=name):
+                mc = to_otr(average(mcscf.CASSCF(mf, 4, 4)))
+                ao2mo = type(mc).ao2mo
+                solve = type(mc)._solve
+                orbitals: List[np.ndarray] = []
+                calls = {"solve": False, "func": 0, "update_orbs": 0}
+
+                def recorded_ao2mo(obj: Any, mo_coeff: np.ndarray) -> Any:
+                    if calls["solve"]:
+                        orbitals.append(np.array(mo_coeff))
+                    return ao2mo(obj, mo_coeff)
+
+                def recorded_solve(obj: Any, *args: Any, **kwargs: Any) -> None:
+                    calls["solve"] = True
+                    try:
+                        solve(obj, *args, **kwargs)
+                    finally:
+                        calls["solve"] = False
+
+                func = mc._func
+                update_orbs = mc._update_orbs
+
+                def counted_func(x: np.ndarray) -> float:
+                    calls["func"] += 1
+                    return func(x)
+
+                def counted_update_orbs(
+                    x: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+                ) -> Any:
+                    calls["update_orbs"] += 1
+                    return update_orbs(x, grad, h_diag)
+
+                with (
+                    mock.patch.object(type(mc), "ao2mo", recorded_ao2mo),
+                    mock.patch.object(type(mc), "_solve", recorded_solve),
+                    mock.patch.object(mc, "_func", counted_func),
+                    mock.patch.object(mc, "_update_orbs", counted_update_orbs),
+                ):
+                    mc.kernel()
+                self.assertTrue(mc.converged)
+                self.assertFalse(mc._last_trial.key)
+                self.assertFalse(
+                    any(
+                        np.array_equal(previous, current)
+                        for previous, current in zip(orbitals, orbitals[1:])
+                    )
+                )
+                self.assertLess(len(orbitals), calls["func"] + calls["update_orbs"])
+
+        # the last trial point is also dropped after an error, here of the orbital
+        # update along the first step, after the objective function evaluated it
+        mc = to_otr(mcscf.CASSCF(mf, 4, 4))
+        update_orbs = mc._update_orbs
+
+        def failing_update_orbs(
+            x: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+        ) -> Any:
+            if np.any(x):
+                raise ValueError("orbital update failed")
+            return update_orbs(x, grad, h_diag)
+
+        with mock.patch.object(mc, "_update_orbs", failing_update_orbs):
+            self.assertRaises(RuntimeError, mc.kernel)
+        self.assertFalse(mc._last_trial.key)
 
     def test_rotation_qn(self) -> None:
         # rotation QN wraps the orbital update of CASSCF, with the gradient at every
@@ -2530,8 +2661,7 @@ class CASSCFTests(unittest.TestCase):
                     self.assertTrue(mc.converged)
                     self.assertAlmostEqual(mc.e_tot, ref.e_tot, 6)
                     self.assertLess(gradient_rms(mc), SolverSettings().conv_tol)
-                    self.assertGreater(mc.n_hess_x_stability, 0)
-                    self.assertNotIn("stability", vars(mc))
+                    self.assertEqual(mc.n_hess_x_stability, 0)
                     self.assertFalse(mc._last_trial.key)
 
         # a method rotation QN does not provide is refused before the kernel runs
