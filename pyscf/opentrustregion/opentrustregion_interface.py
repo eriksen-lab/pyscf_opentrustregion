@@ -2607,6 +2607,39 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
         energy = energy_core + float(np.dot(getattr(self, "weights", [1.0]), energies))
         return energy, eigenstates
 
+    # the last trial point the objective function evaluated, keyed by its step and the
+    # current orbitals and CI vectors: its energy, orbitals, eigenstates and integrals
+    _last_trial = LastResult()
+
+    def _reset(self) -> None:
+        """
+        this function discards everything a previous kernel computed, including the
+        last trial point
+        """
+        super()._reset()
+        self._last_trial = LastResult()
+
+    def _trial_point(self, x: np.ndarray) -> Tuple[Any, ...]:
+        """
+        this function returns the energy, the orbitals, the eigenstates and the
+        integrals at a step from the current orbitals and CI vectors, evaluated once
+        for the last step, so that the orbital update along an accepted step reuses
+        what the objective function computed there
+        """
+        key = (x, self.mo_coeff, *self._ci_vectors(self.ci))
+        if not self._last_trial.matches(key):
+            # the integrals of the last trial point are dropped before those of the new
+            # one are transformed
+            self._last_trial = LastResult()
+            u = ciah.expmat(self.unpack_uniq_var(x[: self.n_param_orb]))
+            rot_mo_coeff = self.rotate_mo(self.mo_coeff, u)
+            eris = self.ao2mo(rot_mo_coeff)
+            energy, states = self._eigenstates(
+                rot_mo_coeff, self._displaced_ci(x), eris
+            )
+            self._last_trial = LastResult.of(key, (energy, rot_mo_coeff, states, eris))
+        return self._last_trial.value
+
     def _func(self, x: np.ndarray) -> float:
         """
         this function returns the energy at a step from the current orbitals and CI
@@ -2616,12 +2649,7 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
         """
         if self._rotates_too_far(x[: self.n_param_orb]):
             return np.inf
-        u = ciah.expmat(self.unpack_uniq_var(x[: self.n_param_orb]))
-
-        rot_mo_coeff = self.rotate_mo(self.mo_coeff, u)
-        eris = self.ao2mo(rot_mo_coeff)
-
-        return self._eigenstates(rot_mo_coeff, self._displaced_ci(x), eris)[0]
+        return self._trial_point(x)[0]
 
     def _update_orbs(
         self, x: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
@@ -2631,13 +2659,13 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
         energy, its gradient, Hessian diagonal and Hessian linear transformation there
         """
         self._moves(x)
-        u = ciah.expmat(self.unpack_uniq_var(x[: self.n_param_orb]))
-        self.mo_coeff = self.rotate_mo(self.mo_coeff, u)
-        eris = self.ao2mo(self.mo_coeff)
 
         # the states move on as the eigenstates within the space the displaced CI
-        # vectors span, at which gen_g_hop's derivatives are those of the energy
-        energy, states = self._eigenstates(self.mo_coeff, self._displaced_ci(x), eris)
+        # vectors span, at which gen_g_hop's derivatives are those of the energy; the
+        # point is that of the last trial point for an accepted step, which is dropped
+        # once it is the current point
+        energy, self.mo_coeff, states, eris = self._trial_point(x)
+        self._last_trial = LastResult()
         self.ci = states[0] if isinstance(self.ci, np.ndarray) else states
 
         new_grad, _, hess_x, new_h_diag = newton_casscf.gen_g_hop(
@@ -2728,8 +2756,12 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
         # number of parameters
         self.n_param = self.n_param_orb + self.n_param_ci
 
-        # call solver
-        self._solve()
+        # call solver, after which the last trial point, whose integrals the kernel
+        # does not need anymore, is dropped, also after an error
+        try:
+            self._solve()
+        finally:
+            self._last_trial = LastResult()
         eris = self.ao2mo(self.mo_coeff)
         self.e_tot, self.e_cas, fcivec = self.casci(self.mo_coeff, self.ci, eris)
         if isinstance(fcivec, np.ndarray):

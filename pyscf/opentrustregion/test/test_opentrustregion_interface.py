@@ -1893,6 +1893,81 @@ class CASSCFTests(unittest.TestCase):
         mc.kernel()
         check_stability_shape(self, mc)
 
+    def test_orbital_update_reuses_the_trial_point(self) -> None:
+        # while the solver runs, the orbital update along an accepted step reuses the
+        # integrals the objective function transformed at its trial point, so that the
+        # integrals are never transformed twice in a row for the same orbitals, also for
+        # a state average, and the kernel keeps the last trial point only while the
+        # solver runs
+        for name, average in (
+            ("single state", lambda mc: mc),
+            ("state average", lambda mc: mcscf.state_average_(mc, [0.6, 0.4])),
+        ):
+            with self.subTest(case=name):
+                mc = to_otr(average(mcscf.CASSCF(mf, 4, 4)))
+                ao2mo = type(mc).ao2mo
+                solve = type(mc)._solve
+                orbitals: List[np.ndarray] = []
+                calls = {"solve": False, "func": 0, "update_orbs": 0}
+
+                def recorded_ao2mo(obj: Any, mo_coeff: np.ndarray) -> Any:
+                    if calls["solve"]:
+                        orbitals.append(np.array(mo_coeff))
+                    return ao2mo(obj, mo_coeff)
+
+                def recorded_solve(obj: Any, *args: Any, **kwargs: Any) -> None:
+                    calls["solve"] = True
+                    try:
+                        solve(obj, *args, **kwargs)
+                    finally:
+                        calls["solve"] = False
+
+                func = mc._func
+                update_orbs = mc._update_orbs
+
+                def counted_func(x: np.ndarray) -> float:
+                    calls["func"] += 1
+                    return func(x)
+
+                def counted_update_orbs(
+                    x: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+                ) -> Any:
+                    calls["update_orbs"] += 1
+                    return update_orbs(x, grad, h_diag)
+
+                with (
+                    mock.patch.object(type(mc), "ao2mo", recorded_ao2mo),
+                    mock.patch.object(type(mc), "_solve", recorded_solve),
+                    mock.patch.object(mc, "_func", counted_func),
+                    mock.patch.object(mc, "_update_orbs", counted_update_orbs),
+                ):
+                    mc.kernel()
+                self.assertTrue(mc.converged)
+                self.assertFalse(mc._last_trial.key)
+                self.assertFalse(
+                    any(
+                        np.array_equal(previous, current)
+                        for previous, current in zip(orbitals, orbitals[1:])
+                    )
+                )
+                self.assertLess(len(orbitals), calls["func"] + calls["update_orbs"])
+
+        # the last trial point is also dropped after an error, here of the orbital
+        # update along the first step, after the objective function evaluated it
+        mc = to_otr(mcscf.CASSCF(mf, 4, 4))
+        update_orbs = mc._update_orbs
+
+        def failing_update_orbs(
+            x: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+        ) -> Any:
+            if np.any(x):
+                raise ValueError("orbital update failed")
+            return update_orbs(x, grad, h_diag)
+
+        with mock.patch.object(mc, "_update_orbs", failing_update_orbs):
+            self.assertRaises(RuntimeError, mc.kernel)
+        self.assertFalse(mc._last_trial.key)
+
 
 def gpu_available() -> bool:
     """
