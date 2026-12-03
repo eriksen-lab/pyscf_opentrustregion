@@ -1043,22 +1043,32 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
     def _gpu_potential(self, dm: np.ndarray) -> lib.NPArrayWithTag:
         """
-        this function returns the effective potential at a density that GPU4PySCF's
-        get_veff builds, in host memory and tagged with the Coulomb and
-        exchange-correlation energies it carries, which PySCF's energy of Kohn-Sham
-        objects reads; GPU4PySCF tags its Coulomb and exchange potentials differently
-        from PySCF, so these are left out
+        this function returns the effective potential at a density, built by
+        GPU4PySCF's get_veff and copied to host memory; get_veff is handed the density
+        and the GPU potential of the last build, so that it builds the Coulomb and
+        exchange parts from the density difference wherever its own SCF does; the
+        returned potential is tagged with the GPU potential (gpu_vhf) for the next
+        build and with the Coulomb and exchange-correlation energies, which PySCF's
+        energy of Kohn-Sham objects reads, but not with GPU4PySCF's Coulomb and
+        exchange potentials, which it tags differently from PySCF
         """
         import cupy
 
         gmf = self._gpu_scf
-        veff = gmf.get_veff(gmf.mol, to_device(dm))
+        dm_last, vhf_last = self._last_built_potential(dm)
+        gpu_vhf_last = getattr(vhf_last, "gpu_vhf", None)
+        veff = gmf.get_veff(
+            gmf.mol,
+            to_device(dm),
+            dm_last=None if gpu_vhf_last is None else dm_last,
+            vhf_last=gpu_vhf_last,
+        )
         tags = {
             name: float(getattr(veff, name))
             for name in ("ecoul", "exc")
             if getattr(veff, name, None) is not None
         }
-        return lib.tag_array(cupy.asnumpy(veff), **tags)
+        return lib.tag_array(cupy.asnumpy(veff), gpu_vhf=veff, **tags)
 
     def _gpu_coulomb_exchange(self, dm: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """

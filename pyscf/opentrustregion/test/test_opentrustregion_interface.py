@@ -1880,12 +1880,24 @@ class GPUTests(unittest.TestCase):
                 self.assertIsNotNone(gmf)
                 self.assertEqual(gmf.direct_scf, "density fitting" not in name)
 
+                handed = []
+                get_veff = gmf.get_veff
+
+                def recording_get_veff(*args: Any, **kwargs: Any) -> Any:
+                    veff = get_veff(*args, **kwargs)
+                    handed.append((kwargs["dm_last"], kwargs["vhf_last"], veff))
+                    return veff
+
+                gmf.get_veff = recording_get_veff
                 dm_first = ref.get_init_guess()
                 dm_second = 1.01 * dm_first
                 otr._potential(dm_first)
 
-                # the Coulomb and exchange builds of the second potential receive the
-                # density difference in direct SCF and the density otherwise
+                # the Coulomb and exchange builds of the second potential, which the
+                # driver builds for restricted and unrestricted objects, receive the
+                # density difference in direct SCF and the density otherwise, and
+                # GPU4PySCF's get_veff, which builds those of the others, is handed the
+                # density and the potential it returned of the first build
                 received = []
                 for build_name in ("get_j", "get_k", "get_jk"):
 
@@ -1901,7 +1913,7 @@ class GPUTests(unittest.TestCase):
 
                     setattr(gmf, build_name, recording)
                 vhf = otr._potential(dm_second)
-                for build_name in ("get_j", "get_k", "get_jk"):
+                for build_name in ("get_j", "get_k", "get_jk", "get_veff"):
                     delattr(gmf, build_name)
                 if density_qn:
                     self.assertGreater(len(received), 0)
@@ -1911,6 +1923,13 @@ class GPUTests(unittest.TestCase):
                             dm_second - dm_first if gmf.direct_scf else dm_second,
                             atol=1e-14,
                         )
+                    self.assertEqual(handed, [])
+                else:
+                    self.assertEqual(len(handed), 2)
+                    self.assertIsNone(handed[0][0])
+                    self.assertIsNone(handed[0][1])
+                    np.testing.assert_array_equal(handed[1][0], dm_first)
+                    self.assertIs(handed[1][1], handed[0][2])
                 ref_vhf = to_otr(make_cpu(molecule))._build_potential(dm_second)
                 np.testing.assert_allclose(vhf, ref_vhf, atol=1e-8)
                 tags = ("vj", "vk", "ecoul", "exc", "vj_spin")
