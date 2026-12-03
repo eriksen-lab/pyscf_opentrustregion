@@ -1197,6 +1197,11 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         # grids and density fitting objects it shares with the wrapped object once more
         super(newton_ah._CIAH_SOSCF, self).reset(mol)
 
+        # reset the GPU4PySCF object, whose molecule, grids and integral caches the
+        # GPU builds use
+        if self._gpu_scf is not None:
+            self._gpu_scf.reset(mol)
+
         # discard what the last kernel computed
         self._reset()
 

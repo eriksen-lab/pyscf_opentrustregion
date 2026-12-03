@@ -1957,6 +1957,18 @@ class GPUTests(unittest.TestCase):
                 stable, _ = otr.stability_check()
                 self.assertTrue(stable)
 
+                # a reset for a new geometry also resets the GPU4PySCF object, whose
+                # potential is then that of the new molecule
+                displaced = molecule.copy()
+                displaced.set_geom_(1.1 * displaced.atom_coords(), unit="Bohr")
+                otr.reset(displaced)
+                self.assertIs(otr._gpu_scf.mol, displaced)
+                ref_otr = to_otr(make_cpu(displaced))
+                dm = ref_otr.get_init_guess()
+                np.testing.assert_allclose(
+                    otr._potential(dm), ref_otr._build_potential(dm), atol=1e-8
+                )
+
         # an object whose effective potential an extension changes, here a solvent
         # model, is not supported, since the driver builds the potentials of restricted
         # and unrestricted objects itself
