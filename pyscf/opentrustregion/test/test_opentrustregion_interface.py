@@ -1691,6 +1691,43 @@ class LocalizerTests(unittest.TestCase):
         loc.kernel()
         check_stability_shape(self, loc)
 
+    def test_edmiston_ruedenberg_reuses_coulomb_and_exchange(self) -> None:
+        # while a kernel runs, the Edmiston-Ruedenberg driver builds the Coulomb and
+        # exchange matrices once for the orbitals the cost function, its gradient and
+        # its Hessian are built at, rather than for each of them, reaches the orbitals
+        # it reaches without the cache, which the kernel bypassing it does not keep,
+        # and keeps the matrices only while it runs
+        get_jk = lo.EdmistonRuedenberg.get_jk
+        builds = {}
+        mo_coeffs = {}
+        for cached in (True, False):
+            with self.subTest(cached=cached):
+                loc = EdmistonRuedenbergOTR(mol, occ_orbs)
+                orbitals: List[np.ndarray] = []
+
+                def counted_get_jk(
+                    obj: Any, u: Optional[np.ndarray] = None
+                ) -> Tuple[np.ndarray, np.ndarray]:
+                    orbitals.append(obj.rotate_orb(u))
+                    return get_jk(obj, u)
+
+                with mock.patch.object(lo.EdmistonRuedenberg, "get_jk", counted_get_jk):
+                    if cached:
+                        loc.kernel()
+                    else:
+                        super(EdmistonRuedenbergOTR, loc).kernel()
+                self.assertTrue(loc.converged)
+                self.assertIsNone(loc._last_jk)
+                builds[cached] = len(orbitals)
+                mo_coeffs[cached] = loc.mo_coeff
+                repeated = any(
+                    np.array_equal(previous, current)
+                    for previous, current in zip(orbitals, orbitals[1:])
+                )
+                self.assertEqual(repeated, not cached)
+        self.assertLess(builds[True], builds[False])
+        np.testing.assert_allclose(mo_coeffs[True], mo_coeffs[False], atol=1e-8)
+
 
 class CASSCFTests(unittest.TestCase):
     """

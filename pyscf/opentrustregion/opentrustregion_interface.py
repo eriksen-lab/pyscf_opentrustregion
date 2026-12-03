@@ -670,6 +670,41 @@ class EdmistonRuedenbergOTR(LocalizerOTR, lo.EdmistonRuedenberg):
     # the Edmiston-Ruedenberg cost function is maximized
     cost_sign = -1.0
 
+    # the Coulomb and exchange matrices of the last orbitals, keyed by these orbitals,
+    # while a kernel runs
+    _last_jk: Optional[LastResult] = None
+
+    def get_jk(self, u: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        this function returns the Coulomb and exchange matrices of the orbitals rotated
+        by u, while a kernel runs reusing those of the last orbitals, from which the
+        cost function, its gradient and its Hessian at the same orbitals are all built
+        """
+        if self._last_jk is None:
+            return super().get_jk(u)
+        mo_coeff = self.rotate_orb(u)
+        if not self._last_jk.matches((mo_coeff,)):
+            self._last_jk = LastResult()
+            self._last_jk = LastResult.of((mo_coeff,), super().get_jk(u))
+        return self._last_jk.value
+
+    def kernel(
+        self,
+        mo_coeff: Optional[np.ndarray] = None,
+        callback: Optional[Callable[..., None]] = None,
+        verbose: Optional[int] = None,
+    ) -> np.ndarray:
+        """
+        this function localizes the orbitals as the kernel of every localizer does,
+        caching the Coulomb and exchange matrices of the last orbitals only while it
+        runs, since they grow with the cube of the number of orbitals
+        """
+        self._last_jk = LastResult()
+        try:
+            return super().kernel(mo_coeff, callback, verbose)
+        finally:
+            self._last_jk = None
+
 
 # the drivers of the PySCF localizers, matched by their exact class, since a subclass
 # such as PipekMezeyComplex can change the cost function
