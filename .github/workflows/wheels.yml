@@ -5,7 +5,8 @@ on:
   # publishing them
   workflow_dispatch:
   # every pull request, so that a change which breaks the distributions or their
-  # combination with PySCF and OpenTrustRegion from PyPI shows before it is merged
+  # combination with PySCF and OpenTrustRegion from PyPI shows before it is merged,
+  # once PyPI has the OpenTrustRegion it requires
   pull_request:
     branches:
       - main
@@ -60,11 +61,43 @@ jobs:
       - name: Check distribution metadata
         run: pipx run twine check --strict dist/*
 
+      # a pull request that adapts the interface to an OpenTrustRegion release not yet
+      # on PyPI requires a version pip cannot find there, so it skips the check of the
+      # wheel with its dependencies from PyPI until that release is out, while the CI
+      # workflow tests it against OpenTrustRegion main; releases and manual runs never
+      # skip it, so that no wheel is published which cannot be installed
+      - name: Check that PyPI has the required OpenTrustRegion
+        id: pypi
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          requirement=$(python - <<'EOF'
+          import glob, zipfile
+          from email.parser import Parser
+          with zipfile.ZipFile(glob.glob("dist/*.whl")[0]) as wheel:
+              names = [name for name in wheel.namelist() if name.endswith("/METADATA")]
+              metadata = Parser().parsestr(wheel.read(names[0]).decode())
+          for requirement in metadata.get_all("Requires-Dist"):
+              if requirement.startswith("pyopentrustregion"):
+                  print(requirement)
+          EOF
+          )
+          if python -m pip install --dry-run --no-deps --ignore-installed --quiet \
+              "$requirement"; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::PyPI has no release satisfying $requirement," \
+              "so the wheel is not verified with its dependencies from PyPI"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # the wheel is installed as a user installs it, with PySCF and OpenTrustRegion
       # from PyPI, so that its tests and the examples check the released combination,
       # which the CI workflow, building OpenTrustRegion from main, does not; they run
       # from outside the checkout, so that they use the installed package
       - name: Verify the wheel with its dependencies from PyPI
+        if: >-
+          github.event_name != 'pull_request' ||
+          steps.pypi.outputs.available == 'true'
         run: |
           set -e
           python -m venv /tmp/wheel-venv

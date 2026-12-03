@@ -9,7 +9,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
-import weakref
 import numpy as np
 from dataclasses import dataclass
 import scipy as sc
@@ -132,17 +131,25 @@ class LastResult:
             return cls(tuple(key), value)
         return cls(tuple(np.array(array, copy=True) for array in key), value)
 
-    def matches(self, key: Tuple[np.ndarray, ...]) -> bool:
+    def matches(self, key: Tuple[np.ndarray, ...], rtol: float = 0.0) -> bool:
         """
         this function returns whether a result is held that was computed at the point
-        the arrays define
+        the arrays define, which requires equal arrays or, for a positive rtol, arrays
+        that differ by at most rtol times the largest entry of the saved array or one,
+        whichever is larger, so that a point whose arrays were computed differently
+        and differ only by rounding matches too
         """
-        return (
-            len(self.key) > 0
-            and len(self.key) == len(key)
-            and all(
+        if not self.key or len(self.key) != len(key):
+            return False
+        if rtol == 0.0:
+            return all(
                 np.array_equal(saved, current) for saved, current in zip(self.key, key)
             )
+        return all(
+            np.shape(saved) == np.shape(current)
+            and np.max(np.abs(saved - current), initial=0.0)
+            <= rtol * max(1.0, np.max(np.abs(saved), initial=0.0))
+            for saved, current in zip(self.key, key)
         )
 
 
@@ -158,7 +165,7 @@ s_gek_setting_fields = setting_fields(SGEKSettingsC)
 # method alone selects the extension: the density QN methods update the Hessian in the
 # space of the density matrices, the rotation QN methods in that of the orbital
 # rotations
-density_qn_methods = ("arh", "symm_arh", "ms_psb", "ms_sp", "ms_sr1")
+density_qn_methods = ("ms_sr1", "arh", "sym_arh", "ms_psb", "ms_sp")
 rotation_qn_methods = ("sr1", "bfgs")
 
 # PySCF uses these field names itself, so their values are inherited from PySCF rather
@@ -197,24 +204,6 @@ def setting_is_assignable(obj: object, setting: str) -> bool:
     return setting != "conv_check" or not isinstance(getattr(obj, setting, None), bool)
 
 
-def weak_method(routine: Callable) -> Callable:
-    """
-    this function returns a function that calls a bound method through a weak reference
-    to its object, and any other routine as it is; a driver hands its methods to the
-    settings and the extension objects, which it keeps alive itself, only through such
-    references, since the methods would otherwise keep the driver alive in a reference
-    cycle, which only the garbage collector frees
-    """
-    if not inspect.ismethod(routine):
-        return routine
-    method: Any = weakref.WeakMethod(routine)
-
-    def call(*args: Any) -> Any:
-        return method()(*args)
-
-    return call
-
-
 def to_device(array: np.ndarray) -> Any:
     """
     this function copies an array in host memory to the GPU directly, whereas CuPy's
@@ -233,14 +222,12 @@ def to_device(array: np.ndarray) -> Any:
 
 def assign_pyscf_logger(obj: object, settings: Settings) -> None:
     """
-    this function hands the messages of the solver, the stability check or an
-    extension to the PySCF log of an object, so that its output and verbosity control
-    them as they control those of PySCF; the library hands on only the messages at its
-    verbosity, which is that of the object, which the settings refer to weakly, like
-    the methods of a driver
+    this function hands the messages of the solver, the stability check or an extension
+    to the PySCF log of an object, so that its output and verbosity control them as
+    they control those of PySCF; the library hands on only the messages at its
+    verbosity, which is that of the object
     """
-    reference = weakref.ref(obj)
-    settings.logger = lambda message: lib.logger.log(reference(), "%s", message)
+    settings.logger = lambda message: lib.logger.log(obj, "%s", message)
 
 
 def assign_stability_settings(
@@ -416,10 +403,7 @@ class OTR:
         self.__dict__.pop("_raw_hess_x", None)
         self.__dict__.pop("_raw_approx_hess_x", None)
 
-    # raw and counted approximate orbital updates and Hessian linear transformations;
-    # the raw orbital update is the object a factory returns, whose Hessian linear
-    # transformation the stability check uses
-    _raw_approx_update_orbs: Any = None
+    # raw and counted approximate Hessian linear transformations
     _raw_approx_hess_x: OTRHessX
 
     def _count_approx_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
@@ -446,14 +430,6 @@ class OTR:
             return func, self._count_approx_hess_x
 
         return update_orbs
-
-    def _approx_stability_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
-        """
-        this function performs the approximate Hessian linear transformation of the
-        quasi-Newton extension for a stability check and counts it
-        """
-        self._raw_approx_update_orbs.hess_x(x, hx)
-        self.n_hess_x_stability += 1
 
     # whether the driver also supports the density QN methods, which work on the
     # density matrices of the mean-field drivers
@@ -501,12 +477,11 @@ class OTR:
         this function returns the objective function which also returns the gradient
         at a trial point, so that rotation QN and S-GEK also learn from a rejected step
         """
-        driver: Any = weakref.proxy(self)
 
         def obj_func_grad(kappa: np.ndarray, grad: np.ndarray) -> float:
             func = obj_func(kappa)
             if np.isfinite(func):
-                grad[:] = driver._trial_gradient(kappa)
+                grad[:] = self._trial_gradient(kappa)
             return func
 
         return obj_func_grad
@@ -524,16 +499,18 @@ class OTR:
         return {"obj_func_grad": self._obj_func_grad(obj_func)}
 
     def _rotation_qn(
-        self, settings: SolverSettings, state: SolverState
+        self,
+        settings: SolverSettings,
+        state: SolverState,
+        update_orbs: Callable[..., Tuple[float, OTRHessX]],
+        obj_func: Callable[[np.ndarray], float],
     ) -> Tuple[Callable, Callable]:
         """
         this function wires the solver settings with a rotation QN object, which wraps
-        the orbital update and the objective function of this object, handed to it as
-        weak references to this object, with the callback functions this driver
-        supplies, and returns the rotation QN orbital update and objective function
+        an orbital update and an objective function, those of this object or of an
+        extension, with the callback functions this driver supplies, and returns the
+        rotation QN orbital update and objective function
         """
-        update_orbs = weak_method(self._update_orbs)
-        obj_func = weak_method(self._func)
         rotation_qn_settings = RotationQNSettings()
         assign_extension_settings(
             self, rotation_qn_settings, rotation_qn_setting_fields
@@ -557,22 +534,14 @@ class OTR:
         state = SolverState()
         if "stability" not in vars(self):
             settings.stability = True
-        update_orbs, obj_func = self._rotation_qn(settings, state)
+        update_orbs, obj_func = self._rotation_qn(
+            settings, state, self._update_orbs, self._func
+        )
         if settings.stability:
-            settings.stability_hess_x = weak_method(self._count_stability_hess_x)
-            settings.stability_settings.approx_hess_x = weak_method(
-                self._approx_stability_hess_x
-            )
-
-        # the rotation QN objects are released with the functions they returned once
-        # the solver has returned
-        self._raw_approx_update_orbs = update_orbs
-        try:
-            self._solve(
-                settings, state, self._count_approx_update_orbs(update_orbs), obj_func
-            )
-        finally:
-            self.__dict__.pop("_raw_approx_update_orbs", None)
+            settings.stability_hess_x = self._count_stability_hess_x
+        self._solve(
+            settings, state, self._count_approx_update_orbs(update_orbs), obj_func
+        )
 
     # the boolean stability setting of the solver shadows the stability() method of
     # PySCF's mean-field and localizer classes; the equivalent is stability_check()
@@ -695,6 +664,13 @@ class OTR:
                 "kernel, which OpenTrustRegion does not have.",
             )
 
+    def _n_param_conv(self) -> int:
+        """
+        this function returns the number of parameters over which the solver of the
+        kernel takes the root mean square gradient it compares with conv_tol
+        """
+        return self.n_param
+
     def stability_check(self) -> Tuple[bool, np.ndarray]:
         """
         this function checks whether the current point is a minimum and returns this
@@ -716,7 +692,7 @@ class OTR:
         # so a gradient the solver would not accept as converged is reported
         solver_settings = SolverSettings()
         assign_solver_settings(self, solver_settings)
-        grad_rms = np.linalg.norm(grad) / np.sqrt(self.n_param)
+        grad_rms = np.linalg.norm(grad) / np.sqrt(self._n_param_conv())
         if not grad_rms < solver_settings.conv_tol:
             lib.logger.warn(
                 self,
@@ -810,9 +786,7 @@ class LocalizerOTR(OTR):
 
         self._raw_hess_x = raw_hess_x
 
-        # the rotation QN objects keep the Hessian linear transformation the orbital
-        # update of their host returned last, so it refers to this object weakly
-        return self.cost_sign * func, weak_method(self._count_hess_x)
+        return self.cost_sign * func, self._count_hess_x
 
     def _trial_gradient(self, kappa: np.ndarray) -> np.ndarray:
         """
@@ -845,7 +819,7 @@ class LocalizerOTR(OTR):
         """
         callbacks = super()._rotation_qn_callbacks(obj_func)
         if self.parallel_transport:
-            callbacks["transport"] = weak_method(self._transport)
+            callbacks["transport"] = self._transport
         return callbacks
 
     def kernel(
@@ -1059,8 +1033,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             "n_virt",
             "clos_idx",
             "open_idx",
-            "n_clos",
-            "n_open",
             "vc_mask",
             "vo_mask",
             "oc_mask",
@@ -1120,8 +1092,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         it the last density and potential built, from which PySCF builds the Coulomb
         and exchange parts from the density difference wherever its own SCF does, in
         direct SCF without in-core integrals, where screening makes the difference
-        cheap; molecular UKS, whose get_veff does not keep the Coulomb potential of
-        each spin, which density QN needs, is built by the driver itself, and, for a
+        cheap; UKS with PySCF's own get_veff, which does not keep the Coulomb potential
+        of each spin, which density QN needs, is built by the driver itself, and, for a
         driver made from a GPU4PySCF object, the Kohn-Sham potentials of restricted and
         unrestricted objects, of which density QN needs the Coulomb and exchange parts,
         are built by the driver itself on the GPU and the others by GPU4PySCF
@@ -1130,7 +1102,11 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             if isinstance(self, (RHFOTR, UHFOTR)):
                 return self._kohn_sham_potential(dm)
             return self._gpu_potential(dm)
-        if self._plain_unrestricted_kohn_sham():
+        if (
+            isinstance(self, UHFOTR)
+            and isinstance(self, scf.hf.KohnShamDFT)
+            and self._plain_potential()
+        ):
             return self._kohn_sham_potential(dm)
         dm_last, vhf_last = self._last_built_potential(dm)
         return self._scf.get_veff(self._scf.mol, dm, dm_last=dm_last, vhf_last=vhf_last)
@@ -1153,9 +1129,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
     def _coulomb_exchange(self, dm: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
         this function returns the Coulomb and exchange matrices at a density, built
-        from the difference to the density of the last build and added to its
-        matrices where PySCF builds incrementally, and, for a driver made from a
-        GPU4PySCF object, built on the GPU
+        from the difference to the density of the last build and added to its matrices
+        where PySCF builds incrementally, and, for a driver made from a GPU4PySCF
+        object, built on the GPU
         """
         with self._incremental_base(dm, ("vj", "vk")) as (dm_last, vhf_last):
             ddm = dm if dm_last is None else np.asarray(dm) - dm_last
@@ -1173,13 +1149,13 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         self, dm: np.ndarray, tags: Tuple[str, ...]
     ) -> Generator[Tuple[Optional[np.ndarray], Any], None, None]:
         """
-        this context manager yields the density and the effective potential of the
-        last build, from which the Coulomb and exchange parts at a density are built
-        from the density difference, under the condition under which PySCF's get_veff
-        builds incrementally (direct SCF without in-core integrals), applied to the
-        object that builds the parts, and if the last build carries the tags the parts
-        are added to, and None for both otherwise; the parts are built within it, since
-        it holds the context in which sgX's get_veff builds, which hands sgX the full
+        this context manager yields the density and the effective potential of the last
+        build, from which the Coulomb and exchange parts at a density are built from
+        the density difference, under the condition under which PySCF's get_veff builds
+        incrementally (direct SCF without in-core integrals), applied to the object
+        that builds the parts, and if the last build carries the tags the parts are
+        added to, and None for both otherwise; the parts are built within it, since it
+        holds the context in which sgX's get_veff builds, which hands sgX the full
         density for its screening and rebuilds from scratch every rebuild_nsteps builds
         """
         builder = self._scf if self._gpu_scf is None else self._gpu_scf
@@ -1202,18 +1178,26 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             else:
                 yield None, None
 
-    def _plain_unrestricted_kohn_sham(self) -> bool:
+    def _plain_potential(self) -> bool:
         """
-        this function returns whether the wrapped object is molecular UKS whose
-        get_veff is PySCF's own, also behind the wrapper of sgX, whose potential the
-        driver can therefore build itself without losing what an extension of PySCF,
-        such as a solvent model or a periodic system, adds through get_veff
+        this function returns whether the get_veff of the wrapped object is that of
+        PySCF's molecular RHF, UHF, RKS or UKS, also when a symmetry-adapted class
+        assigns it or behind the wrapper of sgX, so that the driver can build the
+        potential itself, or take it with the Coulomb and exchange parts PySCF tags
+        onto it, without losing what an extension of PySCF, such as a solvent model or
+        a periodic system, adds through get_veff, which would also build the potential
+        once more wherever the energy or the Fock matrix lacks its tags
         """
         for cls in type(self._scf).__mro__:
             if cls is sgx.sgx._SGXHF:
                 continue
             if "get_veff" in vars(cls):
-                return cls is dft.uks.UKS
+                return vars(cls)["get_veff"] in (
+                    scf.hf.RHF.get_veff,
+                    scf.uhf.UHF.get_veff,
+                    dft.rks.get_veff,
+                    dft.uks.get_veff,
+                )
         return False
 
     def _kohn_sham_potential(self, dm: np.ndarray) -> lib.NPArrayWithTag:
@@ -1228,6 +1212,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         needs and their get_veff do not keep; for a driver made from a GPU4PySCF
         object, it builds on the GPU and returns arrays in host memory
         """
+        from_host: Callable[..., Any]
+        to_host: Callable[..., Any]
         if self._gpu_scf is not None:
             import cupy as xp
             from gpu4pyscf.dft.rks import initialize_grids
@@ -1258,8 +1244,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             vxc += vnlc
 
         # the Coulomb potential, of each spin for UKS, and the exact exchange weighted
-        # as PySCF's get_veff weights it, from the density difference to the last
-        # build where PySCF builds incrementally
+        # as PySCF's get_veff weights it, from the density difference to the last build
+        # where PySCF builds incrementally
         hybrid = ni.libxc.is_hybrid_xc(ks.xc)
         vj_tag = "vj_spin" if unrestricted else "vj"
         parts = (vj_tag, "vk") if hybrid else (vj_tag,)
@@ -1323,11 +1309,12 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
     def _potential(self, dm: np.ndarray, copy: bool = True) -> lib.NPArrayWithTag:
         """
         this function returns the effective potential at a density, reusing the last
-        one whenever the density is unchanged, for which it keeps a copy of the density
-        or, if the caller hands it over because nothing else refers to it, the density
-        itself
+        one whenever the density is unchanged up to rounding, as when the extensions
+        and the kernel compute the density of the same point differently, for which it
+        keeps a copy of the density or, if the caller hands it over because nothing
+        else refers to it, the density itself
         """
-        if not self._last_potential.matches((dm,)):
+        if not self._last_potential.matches((dm,), rtol=1e-12):
             self._last_potential = LastResult.of(
                 (dm,), self._build_potential(dm), copy=copy
             )
@@ -1348,22 +1335,32 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
     def _gpu_potential(self, dm: np.ndarray) -> lib.NPArrayWithTag:
         """
-        this function returns the effective potential at a density that GPU4PySCF's
-        get_veff builds, in host memory and tagged with the Coulomb and
-        exchange-correlation energies it carries, which PySCF's energy of Kohn-Sham
-        objects reads; GPU4PySCF tags its Coulomb and exchange potentials differently
-        from PySCF, so these are left out
+        this function returns the effective potential at a density, built by
+        GPU4PySCF's get_veff and copied to host memory; get_veff is handed the density
+        and the GPU potential of the last build, so that it builds the Coulomb and
+        exchange parts from the density difference wherever its own SCF does; the
+        returned potential is tagged with the GPU potential (gpu_vhf) for the next
+        build and with the Coulomb and exchange-correlation energies, which PySCF's
+        energy of Kohn-Sham objects reads, but not with GPU4PySCF's Coulomb and
+        exchange potentials, which it tags differently from PySCF
         """
         import cupy
 
         gmf = self._gpu_scf
-        veff = gmf.get_veff(gmf.mol, to_device(dm))
+        dm_last, vhf_last = self._last_built_potential(dm)
+        gpu_vhf_last = getattr(vhf_last, "gpu_vhf", None)
+        veff = gmf.get_veff(
+            gmf.mol,
+            to_device(dm),
+            dm_last=None if gpu_vhf_last is None else dm_last,
+            vhf_last=gpu_vhf_last,
+        )
         tags = {
             name: float(getattr(veff, name))
             for name in ("ecoul", "exc")
             if getattr(veff, name, None) is not None
         }
-        return lib.tag_array(cupy.asnumpy(veff), **tags)
+        return lib.tag_array(cupy.asnumpy(veff), gpu_vhf=veff, **tags)
 
     def _gpu_coulomb_exchange(self, dm: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -1376,60 +1373,22 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         vj, vk = gmf.get_jk(gmf.mol, to_device(dm), 1)
         return cupy.asnumpy(vj), cupy.asnumpy(vk)
 
-    # routines a kernel can replace or take over from the extension factories, and
-    # those the last kernel did, which refer to the extension objects of that kernel
-    # and keep them alive and which the next kernel drops, so that its factories wrap
-    # the routines of this object
-    _factory_routines = (
-        "_func",
-        "_update_orbs",
-        "_approx_update_orbs",
-        "_raw_approx_update_orbs",
-        "project",
-        "precond",
-        "stability_get_extra_trial_vectors",
-    )
-    _adopted_routines: Tuple[str, ...] = ()
-
-    # occupied-occupied and virtual-virtual blocks of the rotation of every spin from
-    # the orbitals the MO objects hold to the final ones, with the masks of the
-    # parameters of both, if the last kernel used the MO extension
-    _canonical_rotation: Optional[list] = None
-
-    # the orbitals the last kernel left, which the extension objects of the routines it
-    # adopted describe, if it adopted any, with a weak reference to the object whose
-    # kernel adopted them, which a copy of the object shares the routines with
-    _kernel_orbitals = LastResult()
-
-    def _adopt(self, name: str, routine: Callable) -> None:
-        """
-        this function lets a routine of an extension factory take the place of the
-        method of this object of that name, as an entry of the instance that shadows
-        the method until the routines the kernel adopted are dropped
-        """
-        self.__dict__[name] = routine
-
     def _response_function(
         self, dm0: np.ndarray, scale: float
     ) -> Callable[[np.ndarray, np.ndarray], None]:
         """
         this function returns the response function of the extensions at the density
         matrices of every spin dm0, which scaled are those of the PySCF object, and
-        counts its two-electron builds; the extension objects keep it alive, so it
-        refers to this object weakly and PySCF's response function, which refers to the
-        object it is built on, is built on a view of this object without the routines
-        it adopted from the extension factories and the Hessian linear transformations
-        of its last orbital updates
+        counts its two-electron builds; PySCF's response function, which refers to the
+        object it is built on, is built on a view of this object without the Hessian
+        linear transformations of its last orbital updates
         """
         view = lib.view(self, type(self))
         view._drop_hess_x()
-        for name in self._factory_routines:
-            view.__dict__.pop(name, None)
         gen_response = view.gen_response(dm0=scale * dm0, hermi=1)
-        driver: Any = weakref.proxy(self)
 
         def get_response(dm: np.ndarray, response: np.ndarray) -> None:
-            driver.n_jk_response += 1
+            self.n_jk_response += 1
             response[...] = gen_response(scale * dm)
 
         return get_response
@@ -1443,8 +1402,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         **kwargs: Any,
     ) -> Callable[[np.ndarray], np.ndarray]:
         """
-        this function returns the response function of PySCF, to which a density dm0
-        is handed on only if given, since not every PySCF object takes one, or, for a
+        this function returns the response function of PySCF, to which a density dm0 is
+        handed on only if given, since not every PySCF object takes one, or, for a
         driver made from a GPU4PySCF object, that of GPU4PySCF
         """
         if self._gpu_scf is not None:
@@ -1506,47 +1465,41 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             return np.stack([c for c, _ in pairs]), np.stack([o for _, o in pairs])
         return of_one(dm)
 
-    def _drop_adopted_routines(self) -> None:
-        """
-        this function drops the routines the last kernel adopted from the extension
-        factories, so that the routines of this object apply again
-        """
-        self._canonical_rotation = None
-        self._kernel_orbitals = LastResult()
-        for name in self._adopted_routines:
-            self.__dict__.pop(name, None)
-        self._adopted_routines = ()
-
     def _reset(self) -> None:
         """
         this function discards everything a previous kernel computed, including the
-        density, the effective potentials and the routines it adopted from the
-        extension factories
+        density and the effective potentials
         """
         super()._reset()
         self.__dict__.pop("dm", None)
         self._last_potential = LastResult()
         self._last_potential_adopted = False
-        self._drop_adopted_routines()
 
-    def _follow_orbitals(self) -> None:
+    def reset(self, mol: Optional[gto.Mole] = None) -> SecondOrderOTR:
         """
-        this function keeps the routines the last kernel adopted while the orbitals and
-        occupations are those the kernel left, which the extension objects of these
-        routines keep, and otherwise, or on a copy of the object whose kernel adopted
-        them, whose extension objects refer to that object, drops them and determines
-        the parameters of the current orbitals and occupations, on which the routines of
-        this object work
+        this function resets this object and the wrapped one for a new molecule:
+        PySCF's reset of a second-order solver resets only the wrapped object, whereas
+        this object, an instance of the wrapped class, holds its own in-core integrals
+        and integral screening, which the responses use, so the reset of the wrapped
+        class is applied to this object as well, and everything the last kernel
+        computed for the old molecule is discarded
         """
-        if (
-            self._adopted_routines
-            and self._kernel_orbitals.matches(self._orbs_state())
-            and self._kernel_orbitals.value() is self
-        ):
-            return
+        # reset the wrapped object
+        super().reset(mol)
 
-        self._drop_adopted_routines()
-        self._set_parameters()
+        # reset this object as the wrapped class resets its instances, which resets the
+        # grids and density fitting objects it shares with the wrapped object once more
+        super(newton_ah._CIAH_SOSCF, self).reset(mol)
+
+        # reset the GPU4PySCF object, whose molecule, grids and integral caches the
+        # GPU builds use
+        if self._gpu_scf is not None:
+            self._gpu_scf.reset(mol)
+
+        # discard what the last kernel computed
+        self._reset()
+
+        return self
 
     def _count_stability_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
         """
@@ -1556,16 +1509,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         n_jk_response = self.n_jk_response
         super()._count_stability_hess_x(x, hx)
-        self.n_jk_response_stability += self.n_jk_response - n_jk_response
-
-    def _approx_stability_hess_x(self, x: np.ndarray, hx: np.ndarray) -> None:
-        """
-        this function performs the approximate Hessian linear transformation of the
-        quasi-Newton extension for a stability check and counts it together with the
-        two-electron response builds it requires
-        """
-        n_jk_response = self.n_jk_response
-        super()._approx_stability_hess_x(x, hx)
         self.n_jk_response_stability += self.n_jk_response - n_jk_response
 
     def __init__(self, mf: scf.SCF) -> None:
@@ -1597,6 +1540,69 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 "solver optimizes the energy for the original value and the stability "
                 "check can report instabilities that this energy does not have.",
             )
+
+    def _warn_on_replaced_callbacks(self, extension: str) -> None:
+        """
+        this function warns when a preconditioner or extra trial vectors are set on
+        this object, which the factory of an extension replaces by its own both for the
+        solver and for its stability check, whereas the factory keeps a projection
+        """
+        replaced = [
+            name
+            for name in (
+                "precond",
+                "get_extra_trial_vectors",
+                "stability_get_extra_trial_vectors",
+            )
+            if getattr(self, name, None) is not None
+        ]
+        if replaced:
+            names = ", ".join(replaced)
+            verb = "is" if len(replaced) == 1 else "are"
+            lib.logger.warn(
+                self,
+                f"{names} set on this object {verb} not used by the kernel, since the "
+                f"{extension} extension, which it uses for RHF and UHF, provides its "
+                "own.",
+            )
+
+    def _n_param_oao(self) -> int:
+        """
+        this function returns the number of parameters in the OAO basis, the rotations
+        between the orthogonalized AOs of every particle channel
+        """
+        n_particle = 1 if isinstance(self, RHFOTR) else 2
+        nao = self._scf.mol.nao
+        return n_particle * nao * (nao - 1) // 2
+
+    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        this function returns the occupations and the natural orbitals of the density
+        matrix, of each spin for UHF, which define the orbitals after the OAO extension
+        optimized the density matrices
+        """
+        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
+        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
+        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
+        dm_orth = s_sqrt @ self.dm @ s_sqrt
+        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
+
+        # PySCF orders the orbitals with the occupied ones first, so the natural
+        # orbitals are taken in decreasing occupation, which is rounded to a
+        # nonnegative integer
+        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
+        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
+        return mo_occ, mo_coeff
+
+    def _n_param_conv(self) -> int:
+        """
+        this function returns the number of parameters over which the solver of the
+        kernel takes the root mean square gradient it compares with conv_tol, which in
+        the OAO basis are the OAO parameters: these also hold the occupied-occupied and
+        virtual-virtual rotations, whose gradient vanishes, so that the solver stops at
+        a larger gradient of the occupied-virtual rotations than in the MO basis
+        """
+        return self._n_param_oao() if getattr(self, "oao", False) else self.n_param
 
     def _set_parameters(self) -> None:
         """
@@ -1785,7 +1791,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         dm, veff = self._last_potential.key[0], self._last_potential.value
         u = self._exp_mat(self._unpack(self._rotation(kappa)))
         mo_coeff = self.rotate_mo(self.mo_coeff, u)
-        fock = self.get_fock(self.h1e, self.s1e, veff, dm)
+        fock = self._scf.get_fock(self.h1e, self.s1e, veff, dm)
         return 2 * self._parameters(self._restrict(self._get_grad(mo_coeff, fock)))
 
     def _get_grad(self, mo_coeff: np.ndarray, fock: np.ndarray) -> np.ndarray:
@@ -1811,17 +1817,10 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         static: Dict[str, Callable] = {}
         if self.static_hess:
             static = {
-                "init_hess": weak_method(self._static_hess_x),
-                "init_precond": weak_method(self._static_precond),
+                "init_hess": self._static_hess_x,
+                "init_precond": self._static_precond,
             }
         return {**static, **super()._rotation_qn_callbacks(obj_func)}
-
-    def _orbs_state(self) -> Tuple[np.ndarray, ...]:
-        """
-        this function returns the orbitals and the occupations, which define the
-        point the extension objects of the routines the last kernel adopted describe
-        """
-        return (self.mo_coeff, self.mo_occ)
 
     def _update_orbs(
         self, kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
@@ -1832,13 +1831,13 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         self._moves(kappa)
 
-        # perform orbital rotation and get new fock matrix
+        # rotate the orbitals and build the potential and the Fock matrix there
         u = self._exp_mat(self._unpack(self._rotation(kappa)))
         self.mo_coeff = self.rotate_mo(self.mo_coeff, u)
         dm = self.make_rdm1(self.mo_coeff, self.mo_occ)
         vhf = self._potential(dm)
         self._count_update()
-        self.fock = self.get_fock(self.h1e, self.s1e, vhf, dm)
+        self.fock = self._scf.get_fock(self.h1e, self.s1e, vhf, dm)
         energy = self._scf.energy_tot(dm, self.h1e, vhf)
         new_grad, hess_x, new_h_diag = self.gen_g_hop(
             self.mo_coeff, self.mo_occ, self.fock
@@ -1859,9 +1858,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
         self._raw_hess_x = raw_hess_x
 
-        # the rotation QN object keeps the Hessian linear transformation the orbital
-        # update of its host returned last, so it refers to this object weakly
-        return energy, weak_method(self._count_hess_x)
+        return energy, self._count_hess_x
 
     def _initial_guess(
         self,
@@ -1876,20 +1873,14 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         whose potential it evaluates
         """
         # orthogonalize the AO basis for the eigensolver as PySCF's own kernel does,
-        # which removes linearly dependent AOs, if this version of PySCF supports it
-        eig_kwargs = (
-            {"x": self.check_linear_dependency(self.s1e)}
-            if hasattr(self, "check_linear_dependency")
-            else {}
-        )
+        # which removes linearly dependent AOs
+        x_orth = self.check_linear_dependency(self.s1e)
 
         # the OAO basis rotates all AOs, so it cannot exclude linearly dependent ones
-        if self.oao and "x" in eig_kwargs:
-            if eig_kwargs["x"].shape[1] < self.s1e.shape[0]:
-                raise NotImplementedError(
-                    "The OAO basis is not currently implemented for linearly "
-                    "dependent AOs."
-                )
+        if self.oao and x_orth.shape[1] < self.s1e.shape[0]:
+            raise NotImplementedError(
+                "The OAO basis is not currently implemented for linearly dependent AOs."
+            )
 
         # the given orbitals, whose orbital energies only set the occupation-related
         # attributes of the object
@@ -1897,8 +1888,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             dm = self.make_rdm1(mo_coeff, mo_occ)
             vhf = self._potential(dm)
             self._count_update()
-            fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
-            mo_energy, mo_tmp = self.eig(fock, self.s1e, **eig_kwargs)
+            fock = self._scf.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
+            mo_energy, mo_tmp = self.eig(fock, self.s1e, x=x_orth)
             self.get_occ(mo_energy, mo_tmp)
             return mo_coeff, mo_occ, dm, False
 
@@ -1913,8 +1904,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             dm = self.get_init_guess(self._scf.mol, self.init_guess)
         vhf = self._potential(dm)
         self._count_update()
-        fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
-        mo_energy, mo_coeff = self.eig(fock, self.s1e, **eig_kwargs)
+        fock = self._scf.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
+        mo_energy, mo_coeff = self.eig(fock, self.s1e, x=x_orth)
         mo_occ = self.get_occ(mo_energy, mo_coeff)
         return mo_coeff, mo_occ, dm, True
 
@@ -1969,9 +1960,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         self.h1e = self._scf.get_hcore(mol)
         self.s1e = self._scf.get_ovlp(mol)
 
-        # set default values for OTR extensions, density QN parameterizes the orbitals
-        # in the MO basis unless the orthogonal AO basis is requested, and the
-        # quasi-Newton method, in any letter case, selects density QN or rotation QN
+        # the extensions parameterize the orbitals in the MO basis unless the OAO basis
+        # is requested, and a quasi-Newton method, in any letter case, selects density
+        # QN or rotation QN
         if not hasattr(self, "oao"):
             self.oao = False
         qn_method = self._qn_method()
@@ -2007,8 +1998,36 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 "and periodic systems."
             )
 
+        # S-GEK is performed neither in the OAO basis nor for ROHF, whose redundant
+        # blocks its history cannot be transformed consistently to make vanish
+        if self.s_gek and self.oao:
+            raise RuntimeError("S-GEK cannot be performed in the orthogonal AO basis.")
+        if self.s_gek and isinstance(self, ROHFOTR):
+            raise RuntimeError(
+                "ROHFOTR is not supported for S-GEK because the history cannot be "
+                "transformed consistently to make the redundant blocks vanish on the "
+                "flag manifold."
+            )
+
+        # multisecant SR1 splits the linear potential into a Coulomb and an
+        # exact-exchange term, which requires an exact-exchange kernel that is positive
+        # semidefinite
+        if qn_method == "ms_sr1":
+            self._check_exchange_kernel()
+
+        # density QN splits the effective potential into its Coulomb, exact-exchange
+        # and non-linear parts, which PySCF's own get_veff tags onto it or the driver
+        # builds in its place, whereas the potential an extension of PySCF, such as a
+        # solvent model, adds through get_veff would be in none of them
+        if density_qn and not self._plain_potential():
+            raise NotImplementedError(
+                "Density QN is not currently implemented for objects whose effective "
+                "potential an extension of PySCF changes, such as a solvent model."
+            )
+
         # get initial guess, either orbitals with their density or the eigenvectors of
         # the Fock matrix of a density
+        dm: Optional[np.ndarray]
         mo_coeff, mo_occ, dm, density_guess = self._initial_guess(mo_coeff, mo_occ, dm0)
 
         # exact orbital updates of RHF and UHF in the MO basis come from the MO
@@ -2038,10 +2057,10 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         if not self.oao:
             dm = None
 
-        # share the in-core integrals the wrapped object has just built for the
-        # initial potential so that the responses, which go through this object,
-        # neither cache them a second time nor, when a second copy does not fit, fall
-        # back to direct J/K builds
+        # share the in-core integrals the wrapped object has just built for the initial
+        # potential so that the responses, which go through this object, neither cache
+        # them a second time nor, when a second copy does not fit, fall back to direct
+        # J/K builds
         if self.mol is self._scf.mol and not getattr(self, "with_df", None):
             self._eri = self._scf._eri
 
@@ -2074,8 +2093,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             symm_module = uhf_symm if isinstance(self, UHFOTR) else hf_symm
             orbsym = np.asarray(symm_module.get_orbsym(mol, self.mo_coeff))
 
-        # initialize settings and the state of the solver, which the extension
-        # objects read
+        # initialize settings and the state of the solver, which the extension objects
+        # read
         settings = SolverSettings()
         assign_solver_settings(self, settings)
         state = SolverState()
@@ -2083,9 +2102,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         # number of particles for OAO and density QN
         n_particle = 1 if isinstance(self, RHFOTR) else 2
 
-        # number of parameters in AO basis
+        # the OAO basis has its own number of parameters
         if self.oao:
-            self.n_param = n_particle * self._scf.mol.nao * (self._scf.mol.nao - 1) // 2
+            self.n_param = self._n_param_oao()
 
         # turn on the stability check of the solver for approximate Hessians, unless
         # stability was set on this object, for this solve only
@@ -2096,196 +2115,145 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         # stationary already, so neither an extension object is built nor the solver
         # called
         if self.n_param > 0:
-            # routines before the extensions replace or take over any of them
-            routines = {
-                name: self.__dict__.get(name) for name in self._factory_routines
-            }
+            # the routines the solver calls, those of this object unless the extensions
+            # replace them for this kernel
+            update_orbs: Callable[..., Tuple[float, OTRHessX]] = self._update_orbs
+            obj_func: Callable[[np.ndarray], float] = self._func
 
-            # the routines this object adopts refer to it weakly, like the methods it
-            # hands to the factories and the settings
-            driver: Any = weakref.proxy(self)
+            # the factories replace a preconditioner and extra trial vectors set on
+            # this object, also those of density QN, which builds on the MO or OAO
+            # extension
+            if mo or self.oao:
+                self._warn_on_replaced_callbacks("MO" if mo else "OAO")
 
-            # the extensions replace or take over routines of this object, which are
-            # recorded also if a factory or a check after one raises, so that the next
-            # kernel drops them
-            s_gek_settings: Optional[SGEKSettings] = None
-            try:
-                # get exact orbital updates from the MO or the OAO extension
-                if mo or self.oao:
-                    if mo:
-                        mo_settings = MOSettings()
-                        assign_extension_settings(self, mo_settings, mo_setting_fields)
-                        # run factory, which rotates the MO coefficients in place
-                        exact_update_orbs, obj_func = mo_factory(
-                            self.mo_coeff,
-                            self.s1e,
-                            np.count_nonzero(self.mo_occ, axis=-1),
-                            n_particle,
-                            self._scf.mol.nao,
-                            self.mo_coeff.shape[-1],
-                            weak_method(self._evaluate_dm),
-                            settings,
-                            state,
-                            mo_settings,
-                            orbsym,
-                        )
-                        self._adopt("_func", obj_func)
-                    elif self.oao:
-                        # the extension updates the density in place
-                        if isinstance(self, RHFOTR):
-                            dm_per_spin_ao = dm / 2
-                        else:
-                            dm_per_spin_ao = np.array(dm)
-                        dm = None
-                        oao_settings = OAOSettings()
-                        assign_extension_settings(
-                            self, oao_settings, oao_setting_fields
-                        )
-                        # run factory and set projection
-                        exact_update_orbs, obj_func = oao_factory(
-                            dm_per_spin_ao,
-                            self.s1e,
-                            n_particle,
-                            self._scf.mol.nao,
-                            weak_method(self._evaluate_dm),
-                            settings,
-                            state,
-                            oao_settings,
-                        )
-                        self._adopt("_func", obj_func)
-                        self.project = settings.project
-
-                    # set preconditioner and extra trial vectors
-                    self.precond = settings.precond
-                    self.stability_get_extra_trial_vectors = (
-                        settings.stability_settings.get_extra_trial_vectors
-                    )
-
-                    # the rotation QN factory accepts a wrapper of the returned
-                    # orbital updating function if it is marked as one
-                    @functools.wraps(exact_update_orbs)
-                    def wrapped_update_orbs(
-                        kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
-                    ) -> Tuple[float, OTRHessX]:
-                        n_jk = driver.n_jk
-                        func, hess_x = exact_update_orbs(kappa, grad, h_diag)
-                        if driver._moves(kappa) or driver.n_jk > n_jk:
-                            driver._count_update()
-                        driver._raw_hess_x = hess_x
-
-                        return func, weak_method(driver._count_hess_x)
-
-                    self._adopt("_update_orbs", wrapped_update_orbs)
-
-                # define callback functions for approximate Hessians
-                if density_qn:
-                    density_qn_settings = DensityQNSettings()
-                    assign_extension_settings(
-                        self, density_qn_settings, density_qn_setting_fields
-                    )
-                    # multisecant SR1 splits the linear potential into a Coulomb and an
-                    # exact-exchange term, which requires an exact-exchange kernel that
-                    # is positive semidefinite
-                    if qn_method == "ms_sr1":
-                        self._check_exchange_kernel()
-                    # run factory after the factory of its basis, whose object it builds
-                    # on, which holds the orbitals it updates in place and provides the
-                    # exact Hessian the stability check uses
-                    approx_update_orbs, obj_func = density_qn_factory(
-                        weak_method(self._evaluate_dm_density_qn),
-                        settings,
-                        state,
-                        density_qn_settings,
-                    )
-                    self._adopt("_func", obj_func)
-
-                    # set the preconditioner, which inverts the approximate Hessian, and
-                    # extra trial vectors
-                    self.precond = settings.precond
-                    self.stability_get_extra_trial_vectors = (
-                        settings.stability_settings.get_extra_trial_vectors
-                    )
-
-                    def wrapped_approx_update_orbs(
-                        kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
-                    ) -> Tuple[float, Callable[[np.ndarray, np.ndarray], None]]:
-                        n_jk = driver.n_jk
-                        func, hess_x = approx_update_orbs(kappa, grad, h_diag)
-                        if driver._moves(kappa) or driver.n_jk > n_jk:
-                            driver._count_update()
-                        return func, hess_x
-
-                    self._approx_update_orbs = wrapped_approx_update_orbs
-                    self._raw_approx_update_orbs = approx_update_orbs
-                elif rotation_qn:
-                    self._approx_update_orbs, obj_func = self._rotation_qn(
-                        settings, state
-                    )
-                    self._adopt("_func", obj_func)
-                    self._raw_approx_update_orbs = self._approx_update_orbs
-                elif self.s_gek:
-                    if self.oao:
-                        raise RuntimeError(
-                            "S-GEK cannot be performed in the orthogonal AO basis."
-                        )
-                    if isinstance(self, ROHFOTR):
-                        raise RuntimeError(
-                            "ROHFOTR is not supported for S-GEK because the history "
-                            "cannot be transformed consistently to make the redundant "
-                            "blocks vanish on the flag manifold."
-                        )
-                    # S-GEK takes the place of the solver, with the chart
-                    # transformation of this object, and its settings take the
-                    # objective function with the gradient at a trial point, with which
-                    # its trial acceptance keeps rejected trial points as data
-                    s_gek_settings = SGEKSettings()
-                    assign_extension_settings(
-                        self, s_gek_settings, s_gek_setting_fields
-                    )
-                    s_gek_settings.obj_func_grad = self._obj_func_grad(
-                        weak_method(self._func)
-                    )
-            finally:
-                self._adopted_routines = tuple(
-                    name
-                    for name in self._factory_routines
-                    if self.__dict__.get(name) is not routines[name]
+            # get exact orbital updates from the MO or the OAO extension
+            if mo:
+                mo_settings = MOSettings()
+                assign_extension_settings(self, mo_settings, mo_setting_fields)
+                # run factory, which rotates the MO coefficients in place
+                exact_update_orbs, obj_func = mo_factory(
+                    self.mo_coeff,
+                    self.s1e,
+                    np.count_nonzero(self.mo_occ, axis=-1),
+                    n_particle,
+                    self._scf.mol.nao,
+                    self.mo_coeff.shape[-1],
+                    self._evaluate_dm,
+                    settings,
+                    state,
+                    mo_settings,
+                    orbsym,
                 )
+            elif self.oao:
+                # the extension updates the density in place
+                dm_per_spin_ao: np.ndarray
+                if isinstance(self, RHFOTR):
+                    dm_per_spin_ao = np.asarray(dm) / 2
+                else:
+                    dm_per_spin_ao = np.array(dm)
+                dm = None
+                oao_settings = OAOSettings()
+                assign_extension_settings(self, oao_settings, oao_setting_fields)
+                # run factory
+                exact_update_orbs, obj_func = oao_factory(
+                    dm_per_spin_ao,
+                    self.s1e,
+                    n_particle,
+                    self._scf.mol.nao,
+                    self._evaluate_dm,
+                    settings,
+                    state,
+                    oao_settings,
+                )
+            if mo or self.oao:
 
-            # set (approximate) Hessian linear transformation for stability check
-            if settings.stability:
-                # get linear transformation function which is continuously updated as
-                # the orbitals move
+                # the rotation QN factory accepts a wrapper of the returned orbital
+                # updating function if it is marked as one
+                @functools.wraps(exact_update_orbs)
+                def wrapped_update_orbs(
+                    kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+                ) -> Tuple[float, OTRHessX]:
+                    func, hess_x = exact_update_orbs(kappa, grad, h_diag)
+                    if self._moves(kappa):
+                        self._count_update()
+                    self._raw_hess_x = hess_x
+
+                    return func, self._count_hess_x
+
+                update_orbs = wrapped_update_orbs
+            solver_update_orbs = update_orbs
+
+            # set the exact Hessian linear transformation for the stability check of
+            # the solver, obtained once at the starting orbitals, since it follows the
+            # orbitals as they move, for density QN, rotation QN and S-GEK, whose
+            # approximate Hessians the check must not use, while the exact Hessian of
+            # the solver checks itself
+            if settings.stability and (qn_method is not None or self.s_gek):
                 kappa = np.zeros(self.n_param, dtype=np.float64)
                 grad = np.empty(self.n_param, dtype=np.float64)
                 h_diag = np.empty(self.n_param, dtype=np.float64)
-                self._update_orbs(kappa, grad, h_diag)
+                update_orbs(kappa, grad, h_diag)
 
-                settings.stability_hess_x = weak_method(self._count_stability_hess_x)
-                if hasattr(self, "_approx_update_orbs"):
-                    settings.stability_settings.approx_hess_x = weak_method(
-                        self._approx_stability_hess_x
-                    )
+                settings.stability_hess_x = self._count_stability_hess_x
+
+            # get approximate orbital updates from density QN, whose factory runs after
+            # the factory of its basis, whose object it builds on, which holds the
+            # orbitals it updates in place and provides the exact Hessian the stability
+            # check uses
+            s_gek_settings: Optional[SGEKSettings] = None
+            if density_qn:
+                density_qn_settings = DensityQNSettings()
+                assign_extension_settings(
+                    self, density_qn_settings, density_qn_setting_fields
+                )
+                approx_update_orbs, obj_func = density_qn_factory(
+                    self._evaluate_dm_density_qn,
+                    settings,
+                    state,
+                    density_qn_settings,
+                )
+
+                def wrapped_approx_update_orbs(
+                    kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+                ) -> Tuple[float, Callable[[np.ndarray, np.ndarray], None]]:
+                    n_jk = self.n_jk
+                    func, hess_x = approx_update_orbs(kappa, grad, h_diag)
+                    if self._moves(kappa) or self.n_jk > n_jk:
+                        self._count_update()
+                    return func, hess_x
+
+                solver_update_orbs = self._count_approx_update_orbs(
+                    wrapped_approx_update_orbs
+                )
+            elif rotation_qn:
+                # rotation QN wraps the orbital update and the objective function the
+                # solver would call otherwise
+                approx_update_orbs, obj_func = self._rotation_qn(
+                    settings, state, update_orbs, obj_func
+                )
+                solver_update_orbs = self._count_approx_update_orbs(approx_update_orbs)
+            elif self.s_gek:
+                # S-GEK takes the place of the solver, with the chart transformation of
+                # this object, and its settings take the objective function with the
+                # gradient at a trial point, with which its trial acceptance keeps
+                # rejected trial points as data
+                s_gek_settings = SGEKSettings()
+                assign_extension_settings(self, s_gek_settings, s_gek_setting_fields)
+                s_gek_settings.obj_func_grad = self._obj_func_grad(obj_func)
 
             # call solver
             self._solve(
                 settings,
                 state,
-                (
-                    self._update_orbs
-                    if not hasattr(self, "_approx_update_orbs")
-                    else self._count_approx_update_orbs(self._approx_update_orbs)
-                ),
+                solver_update_orbs,
+                obj_func,
                 s_gek_settings=s_gek_settings,
             )
-
-            # the MO objects keep the orbitals they hold now
-            mo_coeff_evaluated = self.mo_coeff
         else:
             self.converged = True
 
         # get canonical orbitals
-        if self.oao:
+        if self.oao and self.n_param > 0:
             self.dm = 2 * dm_per_spin_ao if isinstance(self, RHFOTR) else dm_per_spin_ao
             self.mo_occ, self.mo_coeff = self._get_orth_mo_coeff()
         self.dm = self.make_rdm1(self.mo_coeff, self.mo_occ)
@@ -2300,7 +2268,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         if mo and orbsym is not None:
             self.mo_coeff = lib.tag_array(self.mo_coeff, orbsym=orbsym)
         self.mo_energy, self.mo_coeff = self._canonicalize(fock)
-        masks_evaluated = self._vo_masks() if mo else []
 
         # write the result to the chkfile as PySCF's kernel does, from the attributes
         # that hold the values it passes
@@ -2308,98 +2275,19 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
         self._finalize()
 
-        # finalizing may reorder the orbitals within the occupied and the virtual
-        # ones, which with symmetry changes the irrep at every orbital index, so the
-        # parameters are set up anew for the final orbitals
-        if not self.oao:
-            self._set_parameters()
-
-        # get the rotation from the orbitals of the MO objects to the final ones with
-        # the masks of the parameters of either, with which a stability check after
-        # the kernel starts from the rotations it would start from at the final
-        # orbitals and returns its direction for these
-        if mo and self.n_param > 0:
-            rotation = (
-                np.swapaxes(mo_coeff_evaluated, -1, -2) @ self.s1e @ self.mo_coeff
-            )
-            occ_idx = self.occ_idx if isinstance(self, UHFOTR) else [self.occ_idx]
-            virt_idx = self.virt_idx if isinstance(self, UHFOTR) else [self.virt_idx]
-            rotation = rotation if isinstance(self, UHFOTR) else rotation[None]
-            self._canonical_rotation = [
-                (u[np.ix_(occ, occ)], u[np.ix_(virt, virt)], mask_evaluated, mask)
-                for u, occ, virt, mask_evaluated, mask in zip(
-                    rotation, occ_idx, virt_idx, masks_evaluated, self._vo_masks()
-                )
-            ]
-            self.stability_get_extra_trial_vectors = weak_method(
-                self._canonical_trial_vectors
-            )
-
-        # the adopted routines describe the orbitals the kernel leaves, which are
-        # recorded with this object so that the routines are dropped once these
-        # orbitals are replaced and kept by none of its copies
-        if self._adopted_routines:
-            self._kernel_orbitals = LastResult.of(self._orbs_state(), weakref.ref(self))
+        # finalizing may reorder the orbitals within the occupied and the virtual ones,
+        # which with symmetry changes the irrep at every orbital index, so the
+        # parameters are set up anew for the final orbitals, on which a stability check
+        # after the kernel works
+        self._set_parameters()
 
         return self.e_tot
-
-    def _vo_masks(self) -> list:
-        """
-        this function returns the virtual-occupied blocks of the masks of the
-        parameters of every spin, whose entries in row-major order are the parameters
-        """
-        if isinstance(self, UHFOTR):
-            return list(self.rot_matrix_mask_vo)
-
-        return [self.rot_matrix_mask_vo]
-
-    def _rotate_canonical(self, vector: np.ndarray, to_canonical: bool) -> np.ndarray:
-        """
-        this function rotates an orbital rotation from the orbitals the MO objects hold
-        to the final ones or back
-        """
-        assert self._canonical_rotation is not None
-        offset, rotated = 0, []
-        for u_occ, u_virt, mask_evaluated, mask in self._canonical_rotation:
-            source, target = (
-                (mask_evaluated, mask) if to_canonical else (mask, mask_evaluated)
-            )
-            x_vo = np.zeros(source.shape)
-            x_vo[source] = vector[offset : offset + np.count_nonzero(source)]
-            offset += int(np.count_nonzero(source))
-            x_vo = u_virt.T @ x_vo @ u_occ if to_canonical else u_virt @ x_vo @ u_occ.T
-            rotated.append(x_vo[target])
-
-        return np.concatenate(rotated)
-
-    def _canonical_trial_vectors(self, trial_vectors: np.ndarray) -> None:
-        """
-        this function returns the rotations along the lowest eigenvalue pairs of the
-        static part of the Hessian at the final, canonical orbitals, the differences of
-        the orbital energies of the parameters, in increasing order and rotated to the
-        orbitals the MO objects hold
-        """
-        assert self._canonical_rotation is not None
-        mo_energy = self.mo_energy if isinstance(self, UHFOTR) else [self.mo_energy]
-        occ_idx = self.occ_idx if isinstance(self, UHFOTR) else [self.occ_idx]
-        virt_idx = self.virt_idx if isinstance(self, UHFOTR) else [self.virt_idx]
-        pairs = np.concatenate(
-            [
-                (energy[virt][:, None] - energy[occ])[mask]
-                for energy, occ, virt, (*_, mask) in zip(
-                    mo_energy, occ_idx, virt_idx, self._canonical_rotation
-                )
-            ]
-        )
-        for vector, idx in zip(trial_vectors, np.argsort(pairs, kind="stable")):
-            unit_vector = np.zeros(pairs.size)
-            unit_vector[idx] = 1.0
-            vector[:] = self._rotate_canonical(unit_vector, False)
 
     def stability_check(self) -> Tuple[bool, np.ndarray]:
         """
         this function checks whether the orbitals and occupations of this object are a
-        minimum, with the Hessian evaluated with the options of this object
+        minimum, with the Hessian evaluated with the options of this object, and
+        returns the direction as occupied-virtual rotations of these orbitals
         """
         self._warn_on_differing_energy_options()
 
@@ -2410,17 +2298,17 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         self.h1e = self._scf.get_hcore(mol)
         self.s1e = self._scf.get_ovlp(mol)
 
-        # the check examines the current orbitals and occupations, also when they
-        # replace the ones the last kernel left
-        self._follow_orbitals()
-        stable, direction = super().stability_check()
+        # the potentials are reused only within a kernel or a check, since the molecule
+        # or the options may have changed since the last one
+        self._last_potential = LastResult()
+        self._last_potential_adopted = False
 
-        # the MO objects hold the orbitals before they were canonicalized and
-        # reordered, so the direction is rotated to the final orbitals
-        if self._canonical_rotation is not None:
-            direction = self._rotate_canonical(direction, True)
+        # the parameters are the occupied-virtual rotations of the current orbitals,
+        # which canonicalization reorders and which orbitals or occupations assigned
+        # after the kernel replace
+        self._set_parameters()
 
-        return stable, direction
+        return super().stability_check()
 
 
 def unit_phases(values: np.ndarray) -> np.ndarray:
@@ -2445,9 +2333,10 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         this function builds the effective potential at a density; restricted
         Hartree-Fock builds it as RHF.get_veff does, from one Coulomb and exchange
         build, but tags both matrices onto the result as Kohn-Sham's potential carries
-        them, since its Coulomb and exact-exchange potentials need them separately
+        them, since its Coulomb and exact-exchange potentials need them separately,
+        unless an extension of PySCF changes the potential through get_veff
         """
-        if isinstance(self, scf.hf.KohnShamDFT):
+        if isinstance(self, scf.hf.KohnShamDFT) or not self._plain_potential():
             return super()._build_potential(dm)
         vj, vk = self._coulomb_exchange(dm)
 
@@ -2477,18 +2366,18 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         self.occ_idx = self.mo_occ == 2
         self.virt_idx = ~self.occ_idx
 
-        # get number of closed, open and virtual orbitals
+        # numbers of occupied and virtual orbitals
         self.n_occ = np.count_nonzero(self.occ_idx)
         self.n_virt = np.count_nonzero(self.virt_idx)
 
-        # full non-redundant mask for the full matrix
+        # mask of the occupied-virtual pairs over the orbitals
         self.rot_matrix_mask = self.virt_idx[:, None] & self.occ_idx
 
-        # get non-redundant mask for the kappa vector which removes the redundancies
-        # from occupation
+        # mask of the parameters among these pairs, all of them without symmetry
         self.kappa_mask = self.rot_matrix_mask[self.rot_matrix_mask]
 
-        # modifiy masks in case of symmetry
+        # with symmetry, only the rotations between orbitals of the same irrep are
+        # parameters
         if self._scf.mol.symmetry:
             # the orbitals are labeled as PySCF's Newton solver labels them, which also
             # works for an object that is not symmetry-adapted, as one built before the
@@ -2498,9 +2387,8 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
             self.kappa_mask = sym_allow[self.rot_matrix_mask]
             self.rot_matrix_mask[self.rot_matrix_mask] = self.kappa_mask
 
-        # get non-redundant mask for virtual-closed, virtual-open, and open-closed
-        # blocks which only describes which of those rotations are redundant due to
-        # symmetry
+        # mask of the parameters within the virtual-occupied block of a rotation, all of
+        # them without symmetry
         self.rot_matrix_mask_vo = self.rot_matrix_mask[
             np.ix_(self.virt_idx, self.occ_idx)
         ]
@@ -2547,7 +2435,7 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         dm_total = 2.0 * dm
         veff = self._potential(dm_total, copy=False)
         if fock is not None:
-            self.fock = self.get_fock(self.h1e, self.s1e, veff, dm_total)
+            self.fock = self._scf.get_fock(self.h1e, self.s1e, veff, dm_total)
             fock[:, :] = self.fock
         response = self._response_function(dm, 2.0) if get_response else None
 
@@ -2596,7 +2484,7 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
                 v_nonlinear[:, :] = 0.0
 
         if fock is not None:
-            fock[:, :] = self.get_fock(self.h1e, self.s1e, veff, dm_total)
+            fock[:, :] = self._scf.get_fock(self.h1e, self.s1e, veff, dm_total)
 
         return self._scf.energy_tot(dm_total, self.h1e, veff)
 
@@ -2696,35 +2584,13 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
 
         return
 
-    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        this function returns the occupations and the natural orbitals of the density
-        matrix, which define the orbitals after the OAO extension optimized the density
-        matrix
-        """
-        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
-        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
-        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
-        dm_orth = s_sqrt @ self.dm @ s_sqrt
-        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
-
-        # PySCF orders the orbitals with the occupied ones first, so the natural
-        # orbitals are taken in decreasing occupation, which is rounded to a
-        # nonnegative integer
-        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
-        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
-        return mo_occ, mo_coeff
-
 
 class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
     """
     this class is the OTR driver for restricted open-shell mean-field objects, whose
     rotations are those of the restricted ones. PySCF's ROHF Hessian lacks the terms
     proportional to the gradient, which vanish at a stationary point, so that it is
-    approximate away from one, which only slows the convergence; PySCF releases up to
-    2.14 also lack orbital-rotation terms that persist at a stationary point
-    (pyscf#3448), so that the stability check of an ROHF point, like PySCF's own, is
-    approximate with those releases
+    approximate away from one, which only slows the convergence
     """
 
     _fix_phase = RHFOTR._fix_phase
@@ -2740,25 +2606,20 @@ class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
         self.open_idx = self.mo_occ == 1
         self.virt_idx = self.mo_occ == 0
 
-        # get number of closed, open and virtual orbitals
-        self.n_clos = np.count_nonzero(self.clos_idx)
-        self.n_open = np.count_nonzero(self.open_idx)
-        self.n_virt = np.count_nonzero(self.virt_idx)
-
-        # define 2D subspace masks with full matrix shape which represent the blocks of
-        # the Flag Manifold
+        # masks of the virtual-closed, virtual-open and open-closed pairs over the
+        # orbitals, the blocks of the flag manifold
         self.vc_mask = self.virt_idx[:, None] & self.clos_idx
         self.vo_mask = self.virt_idx[:, None] & self.open_idx
         self.oc_mask = self.open_idx[:, None] & self.clos_idx
 
-        # full non-redundant mask for the full matrix
+        # mask of all these pairs over the orbitals
         self.rot_matrix_mask = self.vc_mask | self.vo_mask | self.oc_mask
 
-        # get non-redundant mask for the kappa vector which removes the redundancies
-        # from occupation
+        # mask of the parameters among these pairs, all of them without symmetry
         self.kappa_mask = self.rot_matrix_mask[self.rot_matrix_mask]
 
-        # modifiy masks in case of symmetry
+        # with symmetry, only the rotations between orbitals of the same irrep are
+        # parameters
         if self._scf.mol.symmetry:
             # labeled as the restricted orbitals are
             orbsym = hf_symm.get_orbsym(self._scf.mol, self.mo_coeff)
@@ -2869,27 +2730,8 @@ class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
         """
         callbacks = super()._rotation_qn_callbacks(obj_func)
         if self.parallel_transport:
-            callbacks["transport"] = weak_method(self._transport)
+            callbacks["transport"] = self._transport
         return callbacks
-
-    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        this function returns the occupations and the natural orbitals of the total
-        density matrix, which define the orbitals after the OAO extension optimized the
-        density matrix
-        """
-        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
-        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
-        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
-        dm_orth = s_sqrt @ (self.dm[0] + self.dm[1]) @ s_sqrt
-        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
-
-        # PySCF orders the orbitals with the occupied ones first, so the natural
-        # orbitals are taken in decreasing occupation, which is rounded to a
-        # nonnegative integer
-        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
-        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
-        return mo_occ, mo_coeff
 
 
 class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
@@ -2918,31 +2760,14 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
         this function builds the effective potential at a density; unrestricted
         Hartree-Fock builds it from the Coulomb and exchange matrices of each spin and
         tags these onto the result, since its Coulomb and exact-exchange potentials
-        need them separately
+        need them separately, unless an extension of PySCF changes the potential
+        through get_veff
         """
-        if isinstance(self, scf.hf.KohnShamDFT):
+        if isinstance(self, scf.hf.KohnShamDFT) or not self._plain_potential():
             return super()._build_potential(dm)
         vj, vk = self._coulomb_exchange(dm)
 
         return lib.tag_array(vj[0] + vj[1] - vk, vj=vj, vk=vk)
-
-    def _spin_coulomb(self, dm: np.ndarray, veff: lib.NPArrayWithTag) -> np.ndarray:
-        """
-        this function returns the Coulomb potential of each spin separately, which the
-        driver's own Kohn-Sham build tags onto the potential; PySCF's get_veff, which
-        builds the potentials of extensions such as solvent models, tags only the
-        potential of the total density onto its result, so for these only one spin has
-        to be built and the other follows from it by linearity; that build is not
-        counted: the potential at this density has been counted already, and this
-        second pass exists only because get_veff hands back the total rather than the
-        per-spin potentials
-        """
-        vj_spin = getattr(veff, "vj_spin", None)
-        if vj_spin is not None:
-            return np.asarray(vj_spin)
-        vj_alpha = self._scf.get_j(self._scf.mol, dm[0])
-
-        return np.stack((vj_alpha, np.asarray(veff.vj) - vj_alpha))
 
     def _get_indices(self) -> None:
         """
@@ -2954,7 +2779,7 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
         self.occ_idx = [self.mo_occ[0] == 1, self.mo_occ[1] == 1]
         self.virt_idx = [~self.occ_idx[0], ~self.occ_idx[1]]
 
-        # get number of closed, open and virtual orbitals
+        # numbers of occupied and virtual orbitals of either spin
         self.n_occ = [
             np.count_nonzero(self.occ_idx[0]),
             np.count_nonzero(self.occ_idx[1]),
@@ -2964,7 +2789,7 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             np.count_nonzero(self.virt_idx[1]),
         ]
 
-        # get matrix mask for virtual-occupied rotations for alpha and beta spins
+        # masks of the occupied-virtual pairs over the orbitals of either spin
         self.rot_matrix_mask = np.stack(
             (
                 self.virt_idx[0][:, None] & self.occ_idx[0],
@@ -2972,10 +2797,11 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             )
         )
 
-        # get kappa mask for parameters corresponding to virtual-occupied rotations
+        # mask of the parameters among these pairs, all of them without symmetry
         self.kappa_mask = self.rot_matrix_mask[self.rot_matrix_mask]
 
-        # modifiy masks in case of symmetry
+        # with symmetry, only the rotations between orbitals of the same irrep are
+        # parameters
         if self._scf.mol.symmetry:
             # labeled as the restricted orbitals are
             orbsyma, orbsymb = uhf_symm.get_orbsym(self._scf.mol, self.mo_coeff)
@@ -2985,9 +2811,8 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             self.kappa_mask = sym_allow[self.rot_matrix_mask]
             self.rot_matrix_mask[self.rot_matrix_mask] = self.kappa_mask
 
-        # get non-redundant mask for virtual-closed, virtual-open, and open-closed
-        # blocks which only describes which of those rotations are redundant due to
-        # symmetry
+        # masks of the parameters within the virtual-occupied blocks of a rotation of
+        # either spin, all of them without symmetry
         self.rot_matrix_mask_vo = [
             self.rot_matrix_mask[0][np.ix_(self.virt_idx[0], self.occ_idx[0])],
             self.rot_matrix_mask[1][np.ix_(self.virt_idx[1], self.occ_idx[1])],
@@ -3078,10 +2903,9 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             v_exchange[:, :, :] = 0.0 if vk is None else vk
 
         # Coulomb potential of the density matrix of each spin, which Hartree-Fock tags
-        # onto its potential, while Kohn-Sham tags only that of the total density and
-        # needs a second pass
+        # onto its potential as vj and the driver's Kohn-Sham build as vj_spin
         if v_coulomb is not None or (ks and v_nonlinear is not None):
-            vj = self._spin_coulomb(dm, veff) if ks else veff.vj
+            vj = veff.vj_spin if ks else veff.vj
             if v_coulomb is not None:
                 v_coulomb[:, :, :] = vj
 
@@ -3220,25 +3044,6 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             )
         return channels
 
-    def _get_orth_mo_coeff(self) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        this function returns the occupations and the natural orbitals of the density
-        matrix of each spin, which define the orbitals after the OAO extension
-        optimized the density matrices
-        """
-        eigvals_s, eigvecs_s = np.linalg.eigh(self.s1e)
-        s_sqrt = eigvecs_s @ np.diag(np.sqrt(eigvals_s)) @ eigvecs_s.T
-        s_inv_sqrt = eigvecs_s @ np.diag(1.0 / np.sqrt(eigvals_s)) @ eigvecs_s.T
-        dm_orth = s_sqrt @ self.dm @ s_sqrt
-        mo_occ, mo_coeff_oao = np.linalg.eigh(dm_orth)
-
-        # PySCF orders the orbitals with the occupied ones first, so the natural
-        # orbitals are taken in decreasing occupation, which is rounded to a
-        # nonnegative integer
-        mo_occ = np.abs(np.rint(mo_occ[..., ::-1]))
-        mo_coeff = s_inv_sqrt @ mo_coeff_oao[..., ::-1]
-        return mo_occ, mo_coeff
-
 
 class GHFOTR(SecondOrderOTR, newton_ah._SecondOrderGHF):
     """
@@ -3308,8 +3113,8 @@ class X2CRHFOTR(SecondOrderOTR, x2c_newton_ah.SecondOrderX2CRHF):
 
     def _get_indices(self) -> None:
         """
-        this function sets up the mask of the combinations of a virtual and an
-        occupied Kramers pair, each of which has the rotations A and C
+        this function sets up the mask of the combinations of a virtual and an occupied
+        Kramers pair, each of which has the rotations A and C
         """
         occ_pairs = self.mo_occ[::2] > 0
         self.rot_matrix_mask = ~occ_pairs[:, None] & occ_pairs
@@ -3751,7 +3556,7 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
         on the manifold of the orbitals and states differs from the identity
         """
         callbacks = super()._rotation_qn_callbacks(obj_func)
-        callbacks["transport"] = weak_method(self._transport)
+        callbacks["transport"] = self._transport
         return callbacks
 
     def _update_orbs(
@@ -3795,9 +3600,7 @@ class CASSCFOTR(OTR, newton_casscf.CASSCF):
 
         self._raw_hess_x = raw_hess_x
 
-        # the rotation QN objects keep the Hessian linear transformation the orbital
-        # update of their host returned last, so it refers to this object weakly
-        return energy, weak_method(self._count_hess_x)
+        return energy, self._count_hess_x
 
     def kernel(
         self,
