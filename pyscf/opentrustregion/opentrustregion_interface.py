@@ -1709,6 +1709,17 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 update_orbs = wrapped_update_orbs
             solver_update_orbs = update_orbs
 
+            # set the exact Hessian linear transformation for the stability check of
+            # the solver, obtained once at the starting orbitals, since it follows the
+            # orbitals as they move
+            if settings.stability:
+                kappa = np.zeros(self.n_param, dtype=np.float64)
+                grad = np.empty(self.n_param, dtype=np.float64)
+                h_diag = np.empty(self.n_param, dtype=np.float64)
+                update_orbs(kappa, grad, h_diag)
+
+                settings.stability_hess_x = self._count_stability_hess_x
+
             # get approximate orbital updates from density QN, whose factory runs after
             # the factory of its basis, whose object it builds on, which holds the
             # orbitals it updates in place and provides the exact Hessian the stability
@@ -1737,16 +1748,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
                 solver_update_orbs = self._count_approx_update_orbs(
                     wrapped_approx_update_orbs
                 )
-
-            # set Hessian linear transformation for the stability check of the solver,
-            # which is continuously updated as the orbitals move
-            if settings.stability:
-                kappa = np.zeros(self.n_param, dtype=np.float64)
-                grad = np.empty(self.n_param, dtype=np.float64)
-                h_diag = np.empty(self.n_param, dtype=np.float64)
-                update_orbs(kappa, grad, h_diag)
-
-                settings.stability_hess_x = self._count_stability_hess_x
 
             # call solver
             self._solve(settings, state, solver_update_orbs, obj_func)
