@@ -111,17 +111,25 @@ class LastResult:
             return cls(tuple(key), value)
         return cls(tuple(np.array(array, copy=True) for array in key), value)
 
-    def matches(self, key: Tuple[np.ndarray, ...]) -> bool:
+    def matches(self, key: Tuple[np.ndarray, ...], rtol: float = 0.0) -> bool:
         """
         this function returns whether a result is held that was computed at the point
-        the arrays define
+        the arrays define, which requires equal arrays or, for a positive rtol, arrays
+        that differ by at most rtol times the largest entry of the saved array or one,
+        whichever is larger, so that a point whose arrays were computed differently
+        and differ only by rounding matches too
         """
-        return (
-            len(self.key) > 0
-            and len(self.key) == len(key)
-            and all(
+        if not self.key or len(self.key) != len(key):
+            return False
+        if rtol == 0.0:
+            return all(
                 np.array_equal(saved, current) for saved, current in zip(self.key, key)
             )
+        return all(
+            np.shape(saved) == np.shape(current)
+            and np.max(np.abs(saved - current), initial=0.0)
+            <= rtol * max(1.0, np.max(np.abs(saved), initial=0.0))
+            for saved, current in zip(self.key, key)
         )
 
 
@@ -1009,11 +1017,12 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
     def _potential(self, dm: np.ndarray, copy: bool = True) -> lib.NPArrayWithTag:
         """
         this function returns the effective potential at a density, reusing the last
-        one whenever the density is unchanged, for which it keeps a copy of the density
-        or, if the caller hands it over because nothing else refers to it, the density
-        itself
+        one whenever the density is unchanged up to rounding, as when the extensions
+        and the kernel compute the density of the same point differently, for which it
+        keeps a copy of the density or, if the caller hands it over because nothing
+        else refers to it, the density itself
         """
-        if not self._last_potential.matches((dm,)):
+        if not self._last_potential.matches((dm,), rtol=1e-12):
             self._last_potential = LastResult.of(
                 (dm,), self._build_potential(dm), copy=copy
             )

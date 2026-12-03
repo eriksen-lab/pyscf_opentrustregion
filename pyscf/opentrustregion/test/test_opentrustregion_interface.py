@@ -41,6 +41,7 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     EdmistonRuedenbergOTR,
     CASSCFOTR,
     OTR,
+    LastResult,
     SecondOrderOTR,
     assign_extension_settings,
     assign_solver_settings,
@@ -1022,6 +1023,20 @@ class SCFTests(unittest.TestCase):
                     ref_vj, ref_vk = ref.get_jk(molecule, dm_second)
                     np.testing.assert_allclose(vhf.vj, ref_vj, atol=1e-10)
                     np.testing.assert_allclose(vhf.vk, ref_vk, atol=1e-10)
+
+    def test_potential_is_reused_at_the_same_density(self) -> None:
+        # a density that differs from the last one only by rounding, as when the
+        # extensions and the kernel compute the density of the same point differently,
+        # reuses the last potential without a build, while a density at another point
+        # is built anew; other caches keep matching their keys exactly
+        otr = to_otr(scf.RHF(mol))
+        dm = scf.RHF(mol).get_init_guess()
+        vhf = otr._potential(dm)
+        self.assertIs(otr._potential(dm + 1e-14), vhf)
+        self.assertEqual(otr.n_jk_energy, 1)
+        self.assertIsNot(otr._potential(dm + 1e-8), vhf)
+        self.assertEqual(otr.n_jk_energy, 2)
+        self.assertFalse(LastResult.of((dm,), None).matches((dm + 1e-14,)))
 
     def test_kohn_sham_potential(self) -> None:
         # for molecular UKS, the driver builds the potential itself, equal to that of
