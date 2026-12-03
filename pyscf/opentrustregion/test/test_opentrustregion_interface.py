@@ -791,7 +791,12 @@ class SCFTests(unittest.TestCase):
 
     def test_extensions_reject_orbitals_they_do_not_support(self) -> None:
         # OAO and density QN work on the real orbitals of RHF and UHF, so they are
-        # rejected for ROHF, GHF, X2C and complex orbitals
+        # rejected for ROHF, GHF, X2C and complex orbitals, and the OAO basis rotates
+        # all AOs, so it is rejected for linearly dependent ones, here those of a ghost
+        # atom next to an atom
+        lindep = gto.M(
+            atom="H 0 0 0; H 0 0 0.74; ghost-H 0 0 1e-4", basis="sto-3g", verbose=0
+        )
         for name, mf_in, settings, kernel_args in (
             ("GHF", scf.GHF(mol_open), {"oao": True}, {}),
             ("ROHF", scf.ROHF(mol_open), {"qn_method": "arh"}, {}),
@@ -802,6 +807,7 @@ class SCFTests(unittest.TestCase):
                 {"qn_method": "arh"},
                 {"dm0": complex_guess(scf.RHF(mol))},
             ),
+            ("linearly dependent AOs", scf.RHF(lindep), {"oao": True}, {}),
         ):
             with self.subTest(case=name):
                 otr = to_otr(mf_in)

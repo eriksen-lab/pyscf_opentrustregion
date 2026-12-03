@@ -123,7 +123,7 @@ settings of these extensions are set as attributes as well, with the names in th
 [OpenTrustRegion README](https://github.com/eriksen-lab/opentrustregion#optional-extensions),
 which also describes the methods. Neither is available for ROHF, GHF, X2C, complex
 orbitals and periodic systems, nor density QN for objects with a solvent model or the
-OAO basis for symmetry-adapted orbitals.
+OAO basis for symmetry-adapted orbitals or basis sets with linearly dependent AOs.
 
 ```python
 mf = to_otr(scf.RKS(mol, xc="B3LYP"))

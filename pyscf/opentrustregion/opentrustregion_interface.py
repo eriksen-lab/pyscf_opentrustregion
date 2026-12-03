@@ -1445,20 +1445,14 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         whose potential it evaluates
         """
         # orthogonalize the AO basis for the eigensolver as PySCF's own kernel does,
-        # which removes linearly dependent AOs, if this version of PySCF supports it
-        eig_kwargs = (
-            {"x": self.check_linear_dependency(self.s1e)}
-            if hasattr(self, "check_linear_dependency")
-            else {}
-        )
+        # which removes linearly dependent AOs
+        x_orth = self.check_linear_dependency(self.s1e)
 
         # the OAO basis rotates all AOs, so it cannot exclude linearly dependent ones
-        if self.oao and "x" in eig_kwargs:
-            if eig_kwargs["x"].shape[1] < self.s1e.shape[0]:
-                raise NotImplementedError(
-                    "The OAO basis is not currently implemented for linearly "
-                    "dependent AOs."
-                )
+        if self.oao and x_orth.shape[1] < self.s1e.shape[0]:
+            raise NotImplementedError(
+                "The OAO basis is not currently implemented for linearly dependent AOs."
+            )
 
         # the given orbitals, whose orbital energies only set the occupation-related
         # attributes of the object
@@ -1467,7 +1461,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             vhf = self._potential(dm)
             self._count_update()
             fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
-            mo_energy, mo_tmp = self.eig(fock, self.s1e, **eig_kwargs)
+            mo_energy, mo_tmp = self.eig(fock, self.s1e, x=x_orth)
             self.get_occ(mo_energy, mo_tmp)
             return mo_coeff, mo_occ, dm, False
 
@@ -1483,7 +1477,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         vhf = self._potential(dm)
         self._count_update()
         fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
-        mo_energy, mo_coeff = self.eig(fock, self.s1e, **eig_kwargs)
+        mo_energy, mo_coeff = self.eig(fock, self.s1e, x=x_orth)
         mo_occ = self.get_occ(mo_energy, mo_coeff)
         return mo_coeff, mo_occ, dm, True
 
