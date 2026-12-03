@@ -1386,7 +1386,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         """
         self._moves(kappa)
 
-        # perform orbital rotation and get new fock matrix
+        # rotate the orbitals and build the potential and the Fock matrix there
         u = self._exp_mat(self._unpack(self._rotation(kappa)))
         self.mo_coeff = self.rotate_mo(self.mo_coeff, u)
         dm = self.make_rdm1(self.mo_coeff, self.mo_occ)
@@ -1519,9 +1519,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         self.h1e = self._scf.get_hcore(mol)
         self.s1e = self._scf.get_ovlp(mol)
 
-        # set default values for OTR extensions, density QN parameterizes the orbitals
-        # in the MO basis unless the orthogonal AO basis is requested, and the
-        # quasi-Newton method, in any letter case, selects density QN
+        # the extensions parameterize the orbitals in the MO basis unless the OAO basis
+        # is requested, and a quasi-Newton method, in any letter case, selects density
+        # QN
         if not hasattr(self, "oao"):
             self.oao = False
         qn_method = self._qn_method()
@@ -1639,7 +1639,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         # number of particles for OAO and density QN
         n_particle = 1 if isinstance(self, RHFOTR) else 2
 
-        # number of parameters in AO basis
+        # the OAO basis has its own number of parameters
         if self.oao:
             self.n_param = self._n_param_oao()
 
@@ -1876,14 +1876,14 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         self.occ_idx = self.mo_occ == 2
         self.virt_idx = ~self.occ_idx
 
-        # full non-redundant mask for the full matrix
+        # mask of the occupied-virtual pairs over the orbitals
         self.rot_matrix_mask = self.virt_idx[:, None] & self.occ_idx
 
-        # get non-redundant mask for the kappa vector which removes the redundancies
-        # from occupation
+        # mask of the parameters among these pairs, all of them without symmetry
         self.kappa_mask = self.rot_matrix_mask[self.rot_matrix_mask]
 
-        # modifiy masks in case of symmetry
+        # with symmetry, only the rotations between orbitals of the same irrep are
+        # parameters
         if self._scf.mol.symmetry:
             # the orbitals are labeled as PySCF's Newton solver labels them, which also
             # works for an object that is not symmetry-adapted, as one built before the
@@ -2012,20 +2012,20 @@ class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
         self.open_idx = self.mo_occ == 1
         self.virt_idx = self.mo_occ == 0
 
-        # define 2D subspace masks with full matrix shape which represent the blocks of
-        # the Flag Manifold
+        # masks of the virtual-closed, virtual-open and open-closed pairs over the
+        # orbitals, the blocks of the flag manifold
         self.vc_mask = self.virt_idx[:, None] & self.clos_idx
         self.vo_mask = self.virt_idx[:, None] & self.open_idx
         self.oc_mask = self.open_idx[:, None] & self.clos_idx
 
-        # full non-redundant mask for the full matrix
+        # mask of all these pairs over the orbitals
         self.rot_matrix_mask = self.vc_mask | self.vo_mask | self.oc_mask
 
-        # get non-redundant mask for the kappa vector which removes the redundancies
-        # from occupation
+        # mask of the parameters among these pairs, all of them without symmetry
         self.kappa_mask = self.rot_matrix_mask[self.rot_matrix_mask]
 
-        # modifiy masks in case of symmetry
+        # with symmetry, only the rotations between orbitals of the same irrep are
+        # parameters
         if self._scf.mol.symmetry:
             # labeled as the restricted orbitals are
             orbsym = hf_symm.get_orbsym(self._scf.mol, self.mo_coeff)
@@ -2081,7 +2081,7 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
         self.occ_idx = [self.mo_occ[0] == 1, self.mo_occ[1] == 1]
         self.virt_idx = [~self.occ_idx[0], ~self.occ_idx[1]]
 
-        # get matrix mask for virtual-occupied rotations for alpha and beta spins
+        # masks of the occupied-virtual pairs over the orbitals of either spin
         self.rot_matrix_mask = np.stack(
             (
                 self.virt_idx[0][:, None] & self.occ_idx[0],
@@ -2089,10 +2089,11 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             )
         )
 
-        # get kappa mask for parameters corresponding to virtual-occupied rotations
+        # mask of the parameters among these pairs, all of them without symmetry
         self.kappa_mask = self.rot_matrix_mask[self.rot_matrix_mask]
 
-        # modifiy masks in case of symmetry
+        # with symmetry, only the rotations between orbitals of the same irrep are
+        # parameters
         if self._scf.mol.symmetry:
             # labeled as the restricted orbitals are
             orbsyma, orbsymb = uhf_symm.get_orbsym(self._scf.mol, self.mo_coeff)
