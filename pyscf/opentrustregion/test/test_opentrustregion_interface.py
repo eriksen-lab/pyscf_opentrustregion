@@ -1050,6 +1050,33 @@ class SCFTests(unittest.TestCase):
         stable, _ = check_stability_shape(self, otr)
         self.assertTrue(stable)
 
+    def test_single_parameter(self) -> None:
+        # H2 in the minimal basis has a single rotation, between its occupied and its
+        # virtual orbital in the MO basis and between its two AOs in the OAO basis, as
+        # has H2+ between its alpha orbitals in the MO basis, so the stability checks,
+        # the one the solver runs and the one of the object, have a single trial
+        # vector, which they take from the Hessian diagonal, since the extensions
+        # supply no extra trial vector and no random ones are requested
+        h2 = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=0)
+        h2_cation = gto.M(
+            atom="H 0 0 0; H 0 0 1.06", basis="sto-3g", charge=1, spin=1, verbose=0
+        )
+        for name, make, molecule, settings in (
+            ("RHF", scf.RHF, h2, {}),
+            ("RHF", scf.RHF, h2, {"oao": True}),
+            ("RHF", scf.RHF, h2, {"qn_method": "ms_sr1"}),
+            ("RHF", scf.RHF, h2, {"oao": True, "qn_method": "ms_sr1"}),
+            ("UHF", scf.UHF, h2_cation, {}),
+            ("UHF", scf.UHF, h2_cation, {"qn_method": "ms_sr1"}),
+        ):
+            with self.subTest(case=name, **settings):
+                otr = self._check(
+                    make(molecule), make(molecule), stability=True, **settings
+                )
+                self.assertEqual(otr.n_param, 1)
+                stable, _ = check_stability_shape(self, otr)
+                self.assertTrue(stable)
+
     def test_potential_is_built_incrementally(self) -> None:
         # in direct SCF without in-core integrals, where PySCF's own SCF builds the
         # Coulomb and exchange matrices from the density difference, the driver builds
