@@ -739,8 +739,6 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             "virt_idx",
             "clos_idx",
             "open_idx",
-            "n_clos",
-            "n_open",
             "vc_mask",
             "vo_mask",
             "oc_mask",
@@ -2013,10 +2011,6 @@ class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
         self.clos_idx = self.mo_occ == 2
         self.open_idx = self.mo_occ == 1
         self.virt_idx = self.mo_occ == 0
-
-        # get number of closed, open and virtual orbitals
-        self.n_clos = np.count_nonzero(self.clos_idx)
-        self.n_open = np.count_nonzero(self.open_idx)
 
         # define 2D subspace masks with full matrix shape which represent the blocks of
         # the Flag Manifold
