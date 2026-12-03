@@ -1954,10 +1954,7 @@ class ROHFOTR(SecondOrderOTR, newton_ah._SecondOrderROHF):
     this class is the OTR driver for restricted open-shell mean-field objects, whose
     rotations are those of the restricted ones. PySCF's ROHF Hessian lacks the terms
     proportional to the gradient, which vanish at a stationary point, so that it is
-    approximate away from one, which only slows the convergence; PySCF releases up to
-    2.14 also lack orbital-rotation terms that persist at a stationary point
-    (pyscf#3448), so that the stability check of an ROHF point, like PySCF's own, is
-    approximate with those releases
+    approximate away from one, which only slows the convergence
     """
 
     _fix_phase = RHFOTR._fix_phase

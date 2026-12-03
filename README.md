@@ -24,7 +24,7 @@ work using OpenTrustRegion:
 ## Installation
 
 The interface is a PySCF extension available from PyPI, which installs it together
-with PySCF 2.14 or later and `pyopentrustregion`, the Python interface to the
+with PySCF 2.15 or later and `pyopentrustregion`, the Python interface to the
 OpenTrustRegion library:
 
 ```sh
@@ -108,8 +108,8 @@ mf = to_otr(mf)
 ```
 
 A grid changed in place, as by `mf.grids.level = 4`, reaches both objects, since they
-share it. To approximate the Hessian on purpose with a coarser grid, PySCF 2.15 and
-later provide `mf.set_second_grids()`, whose grid only the Hessian uses.
+share it. To approximate the Hessian on purpose with a coarser grid,
+`mf.set_second_grids()` sets a grid that only the Hessian uses.
 
 ### Density QN and the OAO basis
 
@@ -251,9 +251,7 @@ stable, direction = mf.stability_check()
 For the mean-field objects, the check uses the exact Hessian of the occupied-virtual
 rotations of the orbitals they hold, also after a kernel in the OAO basis or with
 `qn_method`, and the direction holds these rotations; for complex orbitals, the real
-parts of the rotations followed by their imaginary parts. The ROHF Hessian of
-PySCF 2.14 and earlier is approximate also at a stationary point, so that the check of
-an ROHF point can misjudge curvatures close to zero there. Note that the solver escapes
+parts of the rotations followed by their imaginary parts. Note that the solver escapes
 saddle points on its own, so a converged result is normally already a minimum.
 
 ## Diagnostics

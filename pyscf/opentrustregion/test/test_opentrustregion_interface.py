@@ -1459,9 +1459,7 @@ class SCFTests(unittest.TestCase):
         with capture_warnings(otr) as log:
             otr.xc = "B3LYP"
             otr.grids.level = 2
-            # the secondary grid only exists in PySCF releases after 2.14
-            if hasattr(otr, "set_second_grids"):
-                otr.set_second_grids(2)
+            otr.set_second_grids(2)
             otr.kernel()
             otr.stability_check()
             self.assertNotIn("to_otr", log.getvalue())
