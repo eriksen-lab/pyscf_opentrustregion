@@ -122,7 +122,8 @@ orthogonalized AO basis instead of the MO basis, with or without `qn_method`. Th
 settings of these extensions are set as attributes as well, with the names in the
 [OpenTrustRegion README](https://github.com/eriksen-lab/opentrustregion#optional-extensions),
 which also describes the methods. Neither is available for ROHF, GHF, X2C, complex
-orbitals and periodic systems, nor the OAO basis for symmetry-adapted orbitals.
+orbitals and periodic systems, nor density QN for objects with a solvent model or the
+OAO basis for symmetry-adapted orbitals.
 
 ```python
 mf = to_otr(scf.RKS(mol, xc="B3LYP"))

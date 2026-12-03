@@ -792,8 +792,8 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         it the last density and potential built, from which PySCF builds the Coulomb
         and exchange parts from the density difference wherever its own SCF does, in
         direct SCF without in-core integrals, where screening makes the difference
-        cheap; molecular UKS, whose get_veff does not keep the Coulomb potential of
-        each spin, which density QN needs, is built by the driver itself, and, for a
+        cheap; UKS with PySCF's own get_veff, which does not keep the Coulomb potential
+        of each spin, which density QN needs, is built by the driver itself, and, for a
         driver made from a GPU4PySCF object, the Kohn-Sham potentials of restricted and
         unrestricted objects, of which density QN needs the Coulomb and exchange parts,
         are built by the driver itself on the GPU and the others by GPU4PySCF
@@ -802,7 +802,11 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             if isinstance(self, (RHFOTR, UHFOTR)):
                 return self._kohn_sham_potential(dm)
             return self._gpu_potential(dm)
-        if self._plain_unrestricted_kohn_sham():
+        if (
+            isinstance(self, UHFOTR)
+            and isinstance(self, scf.hf.KohnShamDFT)
+            and self._plain_potential()
+        ):
             return self._kohn_sham_potential(dm)
         dm_last, vhf_last = self._last_built_potential(dm)
         return self._scf.get_veff(self._scf.mol, dm, dm_last=dm_last, vhf_last=vhf_last)
@@ -874,18 +878,26 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             else:
                 yield None, None
 
-    def _plain_unrestricted_kohn_sham(self) -> bool:
+    def _plain_potential(self) -> bool:
         """
-        this function returns whether the wrapped object is molecular UKS whose
-        get_veff is PySCF's own, also behind the wrapper of sgX, whose potential the
-        driver can therefore build itself without losing what an extension of PySCF,
-        such as a solvent model or a periodic system, adds through get_veff
+        this function returns whether the get_veff of the wrapped object is that of
+        PySCF's molecular RHF, UHF, RKS or UKS, also when a symmetry-adapted class
+        assigns it or behind the wrapper of sgX, so that the driver can build the
+        potential itself, or take it with the Coulomb and exchange parts PySCF tags
+        onto it, without losing what an extension of PySCF, such as a solvent model or
+        a periodic system, adds through get_veff, which would also build the potential
+        once more wherever the energy or the Fock matrix lacks its tags
         """
         for cls in type(self._scf).__mro__:
             if cls is sgx.sgx._SGXHF:
                 continue
             if "get_veff" in vars(cls):
-                return cls is dft.uks.UKS
+                return vars(cls)["get_veff"] in (
+                    scf.hf.RHF.get_veff,
+                    scf.uhf.UHF.get_veff,
+                    dft.rks.get_veff,
+                    dft.uks.get_veff,
+                )
         return False
 
     def _kohn_sham_potential(self, dm: np.ndarray) -> lib.NPArrayWithTag:
@@ -1523,6 +1535,16 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         if qn_method == "ms_sr1":
             self._check_exchange_kernel()
 
+        # density QN splits the effective potential into its Coulomb, exact-exchange
+        # and non-linear parts, which PySCF's own get_veff tags onto it or the driver
+        # builds in its place, whereas the potential an extension of PySCF, such as a
+        # solvent model, adds through get_veff would be in none of them
+        if density_qn and not self._plain_potential():
+            raise NotImplementedError(
+                "Density QN is not currently implemented for objects whose effective "
+                "potential an extension of PySCF changes, such as a solvent model."
+            )
+
         # get initial guess, either orbitals with their density or the eigenvectors of
         # the Fock matrix of a density
         dm: Optional[np.ndarray]
@@ -1803,9 +1825,10 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         this function builds the effective potential at a density; restricted
         Hartree-Fock builds it as RHF.get_veff does, from one Coulomb and exchange
         build, but tags both matrices onto the result as Kohn-Sham's potential carries
-        them, since its Coulomb and exact-exchange potentials need them separately
+        them, since its Coulomb and exact-exchange potentials need them separately,
+        unless an extension of PySCF changes the potential through get_veff
         """
-        if isinstance(self, scf.hf.KohnShamDFT):
+        if isinstance(self, scf.hf.KohnShamDFT) or not self._plain_potential():
             return super()._build_potential(dm)
         vj, vk = self._coulomb_exchange(dm)
 
@@ -2025,31 +2048,14 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
         this function builds the effective potential at a density; unrestricted
         Hartree-Fock builds it from the Coulomb and exchange matrices of each spin and
         tags these onto the result, since its Coulomb and exact-exchange potentials
-        need them separately
+        need them separately, unless an extension of PySCF changes the potential
+        through get_veff
         """
-        if isinstance(self, scf.hf.KohnShamDFT):
+        if isinstance(self, scf.hf.KohnShamDFT) or not self._plain_potential():
             return super()._build_potential(dm)
         vj, vk = self._coulomb_exchange(dm)
 
         return lib.tag_array(vj[0] + vj[1] - vk, vj=vj, vk=vk)
-
-    def _spin_coulomb(self, dm: np.ndarray, veff: lib.NPArrayWithTag) -> np.ndarray:
-        """
-        this function returns the Coulomb potential of each spin separately, which the
-        driver's own Kohn-Sham build tags onto the potential; PySCF's get_veff, which
-        builds the potentials of extensions such as solvent models, tags only the
-        potential of the total density onto its result, so for these only one spin has
-        to be built and the other follows from it by linearity; that build is not
-        counted: the potential at this density has been counted already, and this
-        second pass exists only because get_veff hands back the total rather than the
-        per-spin potentials
-        """
-        vj_spin = getattr(veff, "vj_spin", None)
-        if vj_spin is not None:
-            return np.asarray(vj_spin)
-        vj_alpha = self._scf.get_j(self._scf.mol, dm[0])
-
-        return np.stack((vj_alpha, np.asarray(veff.vj) - vj_alpha))
 
     def _get_indices(self) -> None:
         """
@@ -2144,10 +2150,9 @@ class UHFOTR(SecondOrderOTR, newton_ah._SecondOrderUHF):
             v_exchange[:, :, :] = 0.0 if vk is None else vk
 
         # Coulomb potential of the density matrix of each spin, which Hartree-Fock tags
-        # onto its potential, while Kohn-Sham tags only that of the total density and
-        # needs a second pass
+        # onto its potential as vj and the driver's Kohn-Sham build as vj_spin
         if v_coulomb is not None or (ks and v_nonlinear is not None):
-            vj = self._spin_coulomb(dm, veff) if ks else veff.vj
+            vj = veff.vj_spin if ks else veff.vj
             if v_coulomb is not None:
                 v_coulomb[:, :, :] = vj
 

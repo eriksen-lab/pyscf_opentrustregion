@@ -853,6 +853,40 @@ class SCFTests(unittest.TestCase):
     def test_solvent_model(self) -> None:
         self._check(scf.RHF(mol).ddCOSMO(), scf.RHF(mol).ddCOSMO())
 
+        # every potential comes from the get_veff of the wrapped object, which adds the
+        # potential and the energy of the solvent, so that its energy and the Fock
+        # matrix build none once more and every build is counted, and none from the
+        # get_veff of the driver
+        for name, make_mf, molecule in (
+            ("RHF", scf.RHF, mol),
+            ("UHF", scf.UHF, mol_open),
+            ("RKS", lambda m: dft.RKS(m, xc="b3lyp"), mol),
+            ("UKS", lambda m: dft.UKS(m, xc="b3lyp"), mol_open),
+        ):
+            with self.subTest(name):
+                ref = make_mf(molecule).ddCOSMO().newton().kernel()
+                otr = to_otr(make_mf(molecule).ddCOSMO())
+                calls = {"wrapped": 0, "driver": 0}
+
+                def recording(kind: str, get_veff: Callable) -> Callable:
+                    def call(*args: Any, **kwargs: Any) -> Any:
+                        calls[kind] += 1
+                        return get_veff(*args, **kwargs)
+
+                    return call
+
+                otr._scf.get_veff = recording("wrapped", otr._scf.get_veff)
+                otr.get_veff = recording("driver", otr.get_veff)
+                self.assertAlmostEqual(otr.kernel(), ref, 8)
+                self.assertEqual(calls["wrapped"], otr.n_jk_update + otr.n_jk_energy)
+                self.assertEqual(calls["driver"], 0)
+
+        # density QN would leave the potential of the solvent out of the parts of the
+        # potential it builds its Hessian from
+        otr = to_otr(scf.RHF(mol).ddCOSMO())
+        otr.qn_method = "ms_sr1"
+        self.assertRaises(NotImplementedError, otr.kernel)
+
     def test_periodic_gamma_point(self) -> None:
         cell = pbcgto.M(
             atom="H 0 0 0; H 0 0 0.74",
@@ -994,8 +1028,7 @@ class SCFTests(unittest.TestCase):
         # PySCF's get_veff with every tag and, as the Coulomb potential of each spin,
         # also that of a Coulomb build of either spin density, which density QN reads
         # without a further build, also when built from the density difference to the
-        # last build in direct SCF; with a solvent model, whose contribution comes
-        # through get_veff, PySCF builds it
+        # last build in direct SCF
         for xc in ("b3lyp", "pbe", "wb97x"):
             for direct in (False, True):
                 with self.subTest(xc=xc, direct=direct):
@@ -1005,7 +1038,7 @@ class SCFTests(unittest.TestCase):
                         mf._is_mem_enough = lambda: False
                         ref._is_mem_enough = lambda: False
                     otr = to_otr(mf)
-                    self.assertTrue(otr._plain_unrestricted_kohn_sham())
+                    self.assertTrue(otr._plain_potential())
                     dm_first = ref.get_init_guess()
                     dm_second = 1.01 * dm_first
                     otr._potential(dm_first)
@@ -1048,27 +1081,6 @@ class SCFTests(unittest.TestCase):
                     np.testing.assert_allclose(
                         vhf.vj_spin, ref.get_j(mol_open, dm_second), atol=1e-10
                     )
-
-                    def no_build(*args: Any, **kwargs: Any) -> None:
-                        raise AssertionError("a Coulomb build")
-
-                    otr._scf.get_j = no_build
-                    np.testing.assert_array_equal(
-                        otr._spin_coulomb(dm_second, vhf), vhf.vj_spin
-                    )
-                    del otr._scf.get_j
-
-        # with a solvent model, PySCF builds the potential, and the Coulomb potential
-        # of each spin takes a Coulomb build of one spin density
-        ref = dft.UKS(mol_open, xc="b3lyp")
-        otr = to_otr(dft.UKS(mol_open, xc="b3lyp").ddCOSMO())
-        self.assertFalse(otr._plain_unrestricted_kohn_sham())
-        dm = ref.get_init_guess()
-        vhf = otr._potential(dm)
-        self.assertIsNone(getattr(vhf, "vj_spin", None))
-        np.testing.assert_allclose(
-            otr._spin_coulomb(dm, vhf), ref.get_j(mol_open, dm), atol=1e-10
-        )
 
     def test_sgx(self) -> None:
         # with sgX, whose screening and periodic full rebuilds the incremental
