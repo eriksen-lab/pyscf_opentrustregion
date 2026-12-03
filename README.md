@@ -279,8 +279,8 @@ exact Hessian, and towards `n_hess_x` otherwise.
 Mean-field objects also count their two-electron (Coulomb and exchange) builds:
 
 ```python
-mf.n_jk_update              # effective potentials at points the optimization moves to
-mf.n_jk_energy              # effective potentials at trial points it does not take
+mf.n_jk_update              # effective potentials of orbital updates
+mf.n_jk_energy              # effective potentials at trial points the optimization does not take
 mf.n_jk_response            # responses of exact Hessian linear transformations
 mf.n_jk_response_stability  # the part of n_jk_response from stability checks
 mf.n_jk                     # n_jk_update + n_jk_energy + n_jk_response
