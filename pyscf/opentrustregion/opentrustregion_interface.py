@@ -1416,7 +1416,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
         dm = self.make_rdm1(self.mo_coeff, self.mo_occ)
         vhf = self._potential(dm)
         self._count_update()
-        fock = self.get_fock(self.h1e, self.s1e, vhf, dm)
+        fock = self._scf.get_fock(self.h1e, self.s1e, vhf, dm)
         energy = self._scf.energy_tot(dm, self.h1e, vhf)
         new_grad, hess_x, new_h_diag = self.gen_g_hop(self.mo_coeff, self.mo_occ, fock)
 
@@ -1465,7 +1465,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             dm = self.make_rdm1(mo_coeff, mo_occ)
             vhf = self._potential(dm)
             self._count_update()
-            fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
+            fock = self._scf.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
             mo_energy, mo_tmp = self.eig(fock, self.s1e, x=x_orth)
             self.get_occ(mo_energy, mo_tmp)
             return mo_coeff, mo_occ, dm, False
@@ -1481,7 +1481,7 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
             dm = self.get_init_guess(self._scf.mol, self.init_guess)
         vhf = self._potential(dm)
         self._count_update()
-        fock = self.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
+        fock = self._scf.get_fock(self.h1e, self.s1e, vhf, dm, level_shift_factor=0)
         mo_energy, mo_coeff = self.eig(fock, self.s1e, x=x_orth)
         mo_occ = self.get_occ(mo_energy, mo_coeff)
         return mo_coeff, mo_occ, dm, True
@@ -1937,7 +1937,7 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
         dm_total = 2.0 * dm
         veff = self._potential(dm_total, copy=False)
         if fock is not None:
-            fock[:, :] = self.get_fock(self.h1e, self.s1e, veff, dm_total)
+            fock[:, :] = self._scf.get_fock(self.h1e, self.s1e, veff, dm_total)
         response = self._response_function(dm, 2.0) if get_response else None
 
         return self._scf.energy_tot(dm_total, self.h1e, veff), response
@@ -1985,7 +1985,7 @@ class RHFOTR(SecondOrderOTR, newton_ah._SecondOrderRHF):
                 v_nonlinear[:, :] = 0.0
 
         if fock is not None:
-            fock[:, :] = self.get_fock(self.h1e, self.s1e, veff, dm_total)
+            fock[:, :] = self._scf.get_fock(self.h1e, self.s1e, veff, dm_total)
 
         return self._scf.energy_tot(dm_total, self.h1e, veff)
 
