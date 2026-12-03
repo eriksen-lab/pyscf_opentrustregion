@@ -1711,8 +1711,9 @@ class SecondOrderOTR(OTR, newton_ah._CIAH_SOSCF):
 
             # set the exact Hessian linear transformation for the stability check of
             # the solver, obtained once at the starting orbitals, since it follows the
-            # orbitals as they move
-            if settings.stability:
+            # orbitals as they move, for density QN, whose approximate Hessian the
+            # check must not use, while the exact Hessian of the solver checks itself
+            if settings.stability and density_qn:
                 kappa = np.zeros(self.n_param, dtype=np.float64)
                 grad = np.empty(self.n_param, dtype=np.float64)
                 h_diag = np.empty(self.n_param, dtype=np.float64)

@@ -271,8 +271,8 @@ The first update of a kernel, at its starting point, is counted as well, whereas
 update at the point the last one reached, as at the start of a stability check after a
 kernel, is not. `n_hess_x` counts exact and approximate (`qn_method`) Hessian linear
 transformations alike. The stability check the solver runs upon convergence counts
-towards `n_hess_x_stability` for mean-field objects, which hand it the exact Hessian
-when `stability` is set or `qn_method` turns it on, and towards `n_hess_x` otherwise.
+towards `n_hess_x_stability` for mean-field objects with `qn_method`, which hand it the
+exact Hessian, and towards `n_hess_x` otherwise.
 
 Mean-field objects also count their two-electron (Coulomb and exchange) builds:
 

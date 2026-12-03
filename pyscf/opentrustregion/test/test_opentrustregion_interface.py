@@ -55,7 +55,7 @@ from pyscf.opentrustregion.opentrustregion_interface import (
     stability_setting_aliases,
     stability_setting_fields,
 )
-from pyopentrustregion import SolverSettings, StabilitySettings
+from pyopentrustregion import SolverSettings, StabilitySettings, solver
 from pyopentrustregion.extensions.mo import MOSettings, mo_factory
 from pyopentrustregion.extensions.oao import oao_factory
 
@@ -835,6 +835,52 @@ class SCFTests(unittest.TestCase):
         self.assertRaises(NotImplementedError, otr.kernel)
         self.assertEqual(otr.n_update_orbs, 0)
         self.assertEqual(otr.n_jk, 0)
+
+    def test_stability_check_of_the_solver(self) -> None:
+        # the stability check the solver runs upon convergence uses the exact Hessian
+        # of the solver unless density QN approximates it, when the kernel hands it the
+        # exact Hessian, which it obtains with an exact orbital update at the starting
+        # orbitals before the solver's own first update there
+        for qn_method in (None, "ms_sr1"):
+            with self.subTest(qn_method=qn_method):
+                otr = to_otr(scf.RHF(mol))
+                otr.stability = True
+                otr.qn_method = qn_method
+                updates = []
+
+                def counting_factory(*args: Any, **kwargs: Any) -> Any:
+                    update_orbs, obj_func = mo_factory(*args, **kwargs)
+
+                    def counted(
+                        kappa: np.ndarray, grad: np.ndarray, h_diag: np.ndarray
+                    ) -> Any:
+                        updates.append(np.array(kappa))
+                        return update_orbs(kappa, grad, h_diag)
+
+                    return counted, obj_func
+
+                with (
+                    mock.patch(
+                        "pyscf.opentrustregion.opentrustregion_interface.mo_factory",
+                        counting_factory,
+                    ),
+                    mock.patch(
+                        "pyscf.opentrustregion.opentrustregion_interface.solver",
+                        wraps=solver,
+                    ) as wrapped_solver,
+                ):
+                    otr.kernel()
+                self.assertTrue(otr.converged)
+                stability_hess_x = wrapped_solver.call_args.args[3].stability_hess_x
+                self.assertEqual(stability_hess_x is None, qn_method is None)
+                self.assertFalse(np.any(updates[0]))
+                if qn_method is None:
+                    self.assertTrue(all(np.any(kappa) for kappa in updates[1:]))
+                    self.assertGreater(otr.n_hess_x, 0)
+                    self.assertEqual(otr.n_hess_x_stability, 0)
+                else:
+                    self.assertEqual(len(updates), 1)
+                    self.assertGreater(otr.n_hess_x_stability, 0)
 
     def test_linear_dependencies(self) -> None:
         # PySCF removes the linear dependencies of a basis, here at a threshold raised
